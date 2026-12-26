@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Quiz Generator from Notes</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">Q</span> AI Quiz Generator</div>
+  <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Checking server...</span>
+  <button id="themeBtn" class="ghost" type="button">Dark</button></div>
+</header>
+
+<main class="container">
+  <section class="hero">
+    <h1>AI Quiz Generator from Notes</h1>
+    <p>Paste your study notes and get an instant multiple-choice quiz with automatic evaluation.</p>
+    <ol class="steps"><li class="active">1. Add Notes</li><li>2. Attempt Quiz</li><li>3. View Result</li></ol>
+  </section>
+
+  <section id="inputSection" class="card">
+    <h2>Your Notes</h2>
+    <textarea id="notes" rows="9" placeholder="Paste your notes here (at least 5-6 complete sentences)..."></textarea>
+    <div class="row wrap">
+      <label class="btn secondary">Upload .txt<input id="fileInput" type="file" accept=".txt" hidden></label>
+      <button id="sampleBtn" class="btn secondary" type="button">Load Sample Notes</button>
+      <button id="analyzeBtn" class="btn secondary" type="button">Analyze Notes</button>
+      <span id="wordCount" class="muted">0 words</span>
+    </div>
+    <div id="analysis" class="analysis hidden"></div>
+
+    <div class="config">
+      <div><label>Difficulty</label>
+        <div class="segmented" id="difficulty">
+          <button type="button" data-value="easy">Easy</button>
+          <button type="button" data-value="medium" class="active">Medium</button>
+          <button type="button" data-value="hard">Hard</button>
+        </div></div>
+      <div><label>Questions</label>
+        <select id="count"><option>5</option><option>10</option><option>15</option><option>20</option></select></div>
+      <div><label>Timer</label>
+        <select id="timer"><option value="0">No timer</option><option value="30">30 sec / question</option><option value="60">60 sec / question</option></select></div>
+      <div><label>Shuffle Questions</label>
+        <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
+    </div>
+    <p id="error" class="error hidden"></p>
+    <button id="generateBtn" class="btn primary big" type="button">Generate Quiz</button>
+  </section>
+
+  <section id="quizSection" class="card hidden">
+    <div class="row space"><h2 id="quizTitle">Quiz</h2><span id="timerDisplay" class="timer hidden"></span></div>
+    <div class="progress"><div id="progressBar"></div></div>
+    <p id="questionMeta" class="muted"></p>
+    <h3 id="questionText"></h3>
+    <div id="options"></div>
+    <div id="palette" class="palette"></div>
+    <div class="row space">
+      <button id="prevBtn" class="btn secondary" type="button">Previous</button>
+      <button id="nextBtn" class="btn secondary" type="button">Next</button>
+      <button id="submitBtn" class="btn primary" type="button">Submit Quiz</button>
+    </div>
+  </section>
+
+  <section id="resultSection" class="card hidden">
+    <h2>Result</h2>
+    <div class="result-head">
+      <div class="score-ring"><span id="scorePercent">0%</span><small id="scoreGrade"></small></div>
+      <div id="scoreSummary" class="summary"></div>
+    </div>
+    <div id="review"></div>
+    <div class="row wrap">
+      <button id="downloadBtn" class="btn secondary" type="button">Download Result</button>
+      <button id="printBtn" class="btn secondary" type="button">Print Report</button>
+      <button id="retryBtn" class="btn primary" type="button">Create New Quiz</button>
+    </div>
+  </section>
+
+  <section id="historySection" class="card hidden">
+    <h2>Recent Attempts</h2>
+    <div id="history"></div>
+  </section>
+</main>
+<script src="js/app.js"></script>
+</body>
+</html>
