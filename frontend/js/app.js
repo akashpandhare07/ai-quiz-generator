@@ -1,6 +1,9 @@
 // Frontend logic: talks to the backend REST API. Answers are never
 // received by the browser; evaluation is done by the server.
-const API = location.protocol.startsWith("http") && location.port === "5000"
+// Served over http/https (local Flask or live hosting such as Render):
+// always call the same origin, whatever the port. Only a file:// page
+// needs to point at the local backend explicitly.
+const API = location.protocol.startsWith("http")
   ? "" : "http://127.0.0.1:5000";
 const $ = (id) => document.getElementById(id);
 let difficulty = "medium", quiz = null, current = 0, answers = [];
