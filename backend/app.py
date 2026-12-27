@@ -37,6 +37,9 @@ for _asset in ("index.html", os.path.join("css", "style.css"),
 
 @app.after_request
 def add_cors(response):
+    # Never let browsers/proxies serve a stale page or script after a deploy.
+    if request.path == "/" or request.path.startswith(("/js/", "/css/")):
+        response.headers["Cache-Control"] = "no-cache"
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
