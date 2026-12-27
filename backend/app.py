@@ -449,16 +449,17 @@ def generate():
         timer = round(total_time / max(1, len(questions))) if total_time else 0
     timer = max(0, min(600, timer))
     def _cohort(value):
-        value = (value or "").strip()[:60]
-        return None if value.lower() in ("", "all", "all branches",
-                                         "all classes") else value
+        # Checklist dropdown sends a list; older clients send one string.
+        # "All Branches"/"All Classes" (or empty) means everyone.
+        return database.normalize_cohort(value)
     quiz_id = database.save_quiz(
         difficulty, questions, title=title,
         created_by=current_user()["username"],
         timer_per_question=timer,
         proctored=bool(data.get("proctored", True)),
-        branch=_cohort(data.get("branch")),
-        class_name=_cohort(data.get("class_name") or data.get("class")),
+        branch=_cohort(data.get("branches", data.get("branch"))),
+        class_name=_cohort(data.get("classes",
+                                    data.get("class_name") or data.get("class"))),
         starts_at=starts_at, ends_at=ends_at,
     )
     # The quiz is now published for students. Answers stay on the server.
@@ -469,8 +470,9 @@ def generate():
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
                      "proctored", "created_at", "access_code",
-                     "branch", "class_name", "starts_at", "ends_at",
-                     "schedule_status", "is_open")})
+                     "branch", "branches", "class_name", "classes",
+                     "starts_at", "ends_at", "schedule_status",
+                     "is_open")})
 
 
 @app.get("/api/quizzes")
@@ -515,8 +517,10 @@ def _cohort_error(quiz):
     if database.quiz_visible_to(quiz, user.get("branch"),
                                 user.get("class_name")):
         return None
-    target = " / ".join(x for x in (quiz.get("branch"),
-                                     quiz.get("class_name")) if x)
+    branches = quiz.get("branches") or ([quiz["branch"]] if quiz.get("branch") else [])
+    classes = quiz.get("classes") or ([quiz["class_name"]] if quiz.get("class_name") else [])
+    target = " / ".join(x for x in (", ".join(branches),
+                                     ", ".join(classes)) if x)
     return jsonify({"error": f"This quiz is scheduled for {target} "
                     "students only."}), 403
 
@@ -583,7 +587,7 @@ def verify_quiz_code(quiz_id):
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "branch", "class_name",
+                     "proctored", "branch", "branches", "class_name", "classes",
                      "starts_at", "ends_at", "schedule_status",
                      "is_open")})
 
@@ -618,7 +622,8 @@ def start_quiz(quiz_id):
         "timer_per_question": quiz["timer_per_question"],
         "total_time_seconds": quiz["total_time_seconds"],
         "proctored": quiz["proctored"],
-        "branch": quiz["branch"], "class_name": quiz["class_name"],
+        "branch": quiz["branch"], "branches": quiz["branches"],
+        "class_name": quiz["class_name"], "classes": quiz["classes"],
         "starts_at": quiz["starts_at"], "ends_at": quiz["ends_at"],
         "schedule_status": quiz["schedule_status"],
         "is_open": quiz["is_open"],

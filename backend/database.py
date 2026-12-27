@@ -435,6 +435,35 @@ def quiz_schedule_status(quiz, now=None):
     return "live"
 
 
+def parse_cohort_values(value):
+    """Parse selected Branches/Classes into a clean list.
+
+    Accepts a list (checklist dropdown) or a comma/semicolon-separated
+    string (older single-value quizzes). Empty or an "All ..." option
+    means every student, represented by an empty list.
+    """
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple, set)) else [value]
+    values, seen = [], set()
+    for item in items:
+        for part in str(item or "").replace(";", ",").split(","):
+            part = part.strip()[:60]
+            if not part:
+                continue
+            if part.lower() in ("all", "all branches", "all classes"):
+                return []
+            if part.lower() not in seen:
+                seen.add(part.lower()); values.append(part)
+    return values[:20]
+
+
+def normalize_cohort(value):
+    """Store checklist selections as comma-separated text; None = all."""
+    values = parse_cohort_values(value)
+    return ", ".join(values) if values else None
+
+
 def save_quiz(difficulty, questions, title=None, created_by=None,
               timer_per_question=0, proctored=True, branch=None,
               class_name=None, starts_at=None, ends_at=None):
@@ -450,8 +479,7 @@ def save_quiz(difficulty, questions, title=None, created_by=None,
              datetime.now(timezone.utc).isoformat(),
              title or f"Quiz ({difficulty.title()})", created_by,
              int(timer_per_question or 0), 1 if proctored else 0, access_code,
-             (branch or "").strip() or None,
-             (class_name or "").strip() or None,
+             normalize_cohort(branch), normalize_cohort(class_name),
              normalize_schedule_time(starts_at),
              normalize_schedule_time(ends_at)),
         )
@@ -468,7 +496,10 @@ def _quiz_summary(row, include_access_code=False):
         "total_time_seconds": (row["timer_per_question"] or 0)
         * len(json.loads(row["questions"])),
         "proctored": bool(row["proctored"]),
-        "branch": row["branch"], "class_name": row["class_name"],
+        "branch": normalize_cohort(row["branch"]),
+        "branches": parse_cohort_values(row["branch"]),
+        "class_name": normalize_cohort(row["class_name"]),
+        "classes": parse_cohort_values(row["class_name"]),
         "starts_at": row["starts_at"], "ends_at": row["ends_at"],
         "created_by": row["created_by"],
         "created_at": row["created_at"],
@@ -483,14 +514,15 @@ def _quiz_summary(row, include_access_code=False):
 
 
 def quiz_visible_to(quiz, branch, class_name):
-    """A quiz scheduled for a Branch/Class is visible only to students
-    of that cohort. Empty branch/class on the quiz means all students."""
+    """Visible if student's Branch/Class matches ANY selected value.
+    Empty selection (All Branches/All Classes) means all students."""
     def _match(scheduled, student_value):
-        return (not scheduled or not str(scheduled).strip()
-                or str(scheduled).strip().lower()
-                == str(student_value or "").strip().lower())
-    return (_match(quiz.get("branch"), branch)
-            and _match(quiz.get("class_name"), class_name))
+        selected = parse_cohort_values(scheduled)
+        return (not selected or str(student_value or "").strip().lower()
+                in {value.lower() for value in selected})
+    return (_match(quiz.get("branches") or quiz.get("branch"), branch)
+            and _match(quiz.get("classes") or quiz.get("class_name"),
+                       class_name))
 
 
 def list_quizzes(limit=50, include_access_code=False, branch=None,
