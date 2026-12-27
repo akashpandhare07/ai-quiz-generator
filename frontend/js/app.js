@@ -547,14 +547,51 @@ async function loadAdminStudents() {
     document.querySelectorAll("[data-reject]").forEach((b) =>
       { b.onclick = () => decideSignup(b.dataset.reject, "reject"); });
     $("studentList").innerHTML = students.length
-      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID (PRN)</th><th>Email</th><th>Branch</th><th>Class</th><th>Status</th><th>Info</th></tr>` +
+      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID (PRN)</th><th>Email</th><th>Branch</th><th>Class</th><th>Status</th><th>Actions</th></tr>` +
         students.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td>${esc(st.username)}</td>` +
           `<td>${esc(st.email || "-")}</td><td>${esc(st.branch || "-")}</td><td>${esc(st.class_name || "-")}</td><td>${esc(st.status)}</td>` +
-          `<td><button class="btn secondary" type="button" data-student-info="${esc(st.username)}">View</button></td></tr>`).join("") + "</table></div>"
+          `<td><div class="student-actions">` +
+          `<button class="btn secondary" type="button" data-student-info="${esc(st.username)}">View</button>` +
+          `<button class="btn danger" type="button" data-remove-student="${esc(st.username)}" data-student-name="${esc(st.display_name || st.username)}">Remove</button>` +
+          `</div></td></tr>`).join("") + "</table></div>"
       : `<p class="muted">No student accounts yet.</p>`;
     document.querySelectorAll("[data-student-info]").forEach((b) =>
       { b.onclick = () => showStudentDetail(b.dataset.studentInfo); });
+    bindRemoveStudentButtons();
   } catch (e) { showError(e.message); }
+}
+// Admin removes a student account (confirm first). The student can no
+// longer log in; past attempts and warning photo proof stay in history.
+async function removeStudent(username, name, btn) {
+  if (!confirm(`Remove student "${name}" (${username})?\n\n` +
+      `They will no longer be able to log in. Past attempts and ` +
+      `warning photo proof will stay in Admin history.`)) return null;
+  const oldText = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Removing..."; }
+  try {
+    return await api(
+      `/api/admin/students/${encodeURIComponent(username)}`,
+      { method: "DELETE" });
+  } catch (e) {
+    alert(e.message);
+    if (btn) { btn.disabled = false; btn.textContent = oldText; }
+    return null;
+  }
+}
+function showAdminStudentsMsg(message) {
+  $("adminStudentsMsg").textContent = message;
+  $("adminStudentsMsg").classList.remove("hidden");
+}
+function bindRemoveStudentButtons() {
+  document.querySelectorAll("[data-remove-student]").forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await removeStudent(
+        btn.dataset.removeStudent, btn.dataset.studentName, btn);
+      if (!res) return;
+      showAdminStudentsMsg(res.message);
+      loadAdminStudents(); loadHistory(); loadWarningProof();
+    };
+  });
 }
 async function decideSignup(username, action) {
   try {
@@ -1027,7 +1064,17 @@ async function showStudentDetail(username) {
       `Email: ${esc(st.email || "-")}<br>Branch / Class: <b>${esc(st.branch || "-")} / ${esc(st.class_name || "-")}</b><br>Status: ${esc(st.status)}` +
       `${st.created_at ? `<br>Account created: ${new Date(st.created_at).toLocaleString()}` : ""}<br>` +
       `Total quizzes attempted: <b>${data.attempts.length}</b> &middot; ` +
-      `Warnings recorded: <b>${data.warnings.length}</b></div>`;
+      `Warnings recorded: <b>${data.warnings.length}</b></div>` +
+      `<div class="row wrap"><button class="btn danger" type="button" ` +
+      `id="removeStudentDetailBtn">Remove Student Account</button></div>`;
+    $("removeStudentDetailBtn").onclick = async (e) => {
+      const res = await removeStudent(st.username,
+        st.display_name || st.username, e.currentTarget);
+      if (!res) return;
+      showPanel("adminStudentsSection");
+      showAdminStudentsMsg(res.message);
+      loadAdminStudents(); loadHistory(); loadWarningProof();
+    };
     $("studentDetailAttempts").innerHTML = attemptsTable(data.attempts, false);
     $("studentDetailWarnings").innerHTML = proofGrid(data.warnings, false);
     showPanel("studentDetailSection");
