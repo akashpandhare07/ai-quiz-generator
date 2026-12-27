@@ -697,7 +697,8 @@ function loadAdminSettings() {
   $("adminSettingsEmail").value = currentUser.email ||
     (currentUser.username.includes("@") ? currentUser.username : "");
   ["adminSettingsCurrentPassword", "adminSettingsNewPassword",
-   "adminSettingsConfirmPassword"].forEach((id) => { $(id).value = ""; });
+   "adminSettingsConfirmPassword", "adminSettingsOtp"]
+    .forEach((id) => { $(id).value = ""; });
   $("adminSettingsError").classList.add("hidden");
   $("adminSettingsMsg").classList.add("hidden");
 }
@@ -711,6 +712,13 @@ $("adminSettingsForm").onsubmit = async (e) => {
     err.classList.remove("hidden");
     return;
   }
+  if (newPassword && $("adminSettingsOtp").value.trim().length !== 6) {
+    err.textContent = "OTP is required to change your password. " +
+      "Click Send OTP, then enter the 6-digit code sent to your " +
+      "registered email.";
+    err.classList.remove("hidden");
+    return;
+  }
   try {
     const res = await api("/api/admin/settings", { method: "PUT",
       body: JSON.stringify({
@@ -718,10 +726,90 @@ $("adminSettingsForm").onsubmit = async (e) => {
         email: $("adminSettingsEmail").value.trim(),
         current_password: $("adminSettingsCurrentPassword").value,
         new_password: newPassword,
+        otp_code: $("adminSettingsOtp").value.trim(),
       })});
     currentUser = res.user;
     renderUserBadge();
     loadAdminSettings();
+    msg.textContent = res.message;
+    msg.classList.remove("hidden");
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.remove("hidden");
+  }
+};
+async function sendSettingsOtp(btn, url, currentPasswordId,
+                               newPasswordId, err, msg) {
+  err.classList.add("hidden"); msg.classList.add("hidden");
+  if (!$(currentPasswordId).value || !$(newPasswordId).value) {
+    err.textContent = "Fill Current Password and New Password " +
+      "first, then click Send OTP.";
+    err.classList.remove("hidden");
+    return;
+  }
+  const oldText = btn.textContent;
+  btn.disabled = true; btn.textContent = "Sending OTP...";
+  try {
+    const res = await api(url, { method: "POST", body: JSON.stringify({
+      current_password: $(currentPasswordId).value })});
+    msg.textContent = res.message;
+    msg.classList.remove("hidden");
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.remove("hidden");
+  } finally {
+    btn.disabled = false; btn.textContent = oldText;
+  }
+}
+$("adminSettingsSendOtpBtn").onclick = (e) => sendSettingsOtp(
+  e.currentTarget, "/api/admin/settings/send-otp",
+  "adminSettingsCurrentPassword", "adminSettingsNewPassword",
+  $("adminSettingsError"), $("adminSettingsMsg"));
+// ---- Student Settings: change own password with email OTP -------------
+function loadStudentSettings() {
+  if (!currentUser || currentUser.role !== "student") return;
+  $("studentSettingsUsername").textContent = currentUser.username;
+  $("studentSettingsEmail").textContent =
+    currentUser.email || "Not registered - ask your Admin to add it";
+  ["studentSettingsCurrentPassword", "studentSettingsNewPassword",
+   "studentSettingsConfirmPassword", "studentSettingsOtp"]
+    .forEach((id) => { $(id).value = ""; });
+  $("studentSettingsError").classList.add("hidden");
+  $("studentSettingsMsg").classList.add("hidden");
+}
+$("studentSettingsSendOtpBtn").onclick = (e) => sendSettingsOtp(
+  e.currentTarget, "/api/student/change-password/send-otp",
+  "studentSettingsCurrentPassword", "studentSettingsNewPassword",
+  $("studentSettingsError"), $("studentSettingsMsg"));
+$("studentSettingsForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const err = $("studentSettingsError"), msg = $("studentSettingsMsg");
+  err.classList.add("hidden"); msg.classList.add("hidden");
+  const newPassword = $("studentSettingsNewPassword").value;
+  const problem = newPassword.length < 8
+    ? "New password must be at least 8 characters."
+    : newPassword !== $("studentSettingsConfirmPassword").value
+      ? "New password and confirm password do not match."
+      : $("studentSettingsOtp").value.trim().length !== 6
+        ? "Please enter the 6-digit OTP sent to your registered " +
+          "email. Click Send OTP first if you have not received one."
+        : "";
+  if (problem) {
+    err.textContent = problem;
+    err.classList.remove("hidden");
+    return;
+  }
+  try {
+    const res = await api("/api/student/change-password",
+      { method: "POST", body: JSON.stringify({
+        current_password: $("studentSettingsCurrentPassword").value,
+        new_password: newPassword,
+        confirm_password: $("studentSettingsConfirmPassword").value,
+        otp_code: $("studentSettingsOtp").value.trim(),
+      })});
+    currentUser = res.user;
+    renderUserBadge();
+    loadStudentSettings();
     msg.textContent = res.message;
     msg.classList.remove("hidden");
   } catch (ex) {
@@ -864,7 +952,7 @@ document.addEventListener("visibilitychange", () => {
 const PANEL_IDS = ["loginSection", "inputSection", "studentSection",
   "codeSection", "instructionsSection", "adminQuizzesSection",
   "adminStudentsSection", "adminWarningsSection", "studentDetailSection",
-  "adminSettingsSection",
+  "adminSettingsSection", "studentSettingsSection",
   "quizSection", "resultSection", "historySection"];
 const DASHBOARD_PANELS = {
   admin: [["inputSection", "Add Notes"], ["adminQuizzesSection", "Published Quizzes"],
@@ -873,7 +961,8 @@ const DASHBOARD_PANELS = {
           ["adminWarningsSection", "Warning Proof"],
           ["adminSettingsSection", "Admin Settings"]],
   student: [["studentSection", "Available Quizzes"],
-            ["historySection", "My Previous Quizzes"]],
+            ["historySection", "My Previous Quizzes"],
+            ["studentSettingsSection", "Student Settings"]],
 };
 function showPanel(panelId) {
   currentPanelId = panelId;
@@ -893,6 +982,7 @@ function showPanel(panelId) {
         if (b.dataset.panel === "adminWarningsSection") loadWarningProof();
         if (b.dataset.panel === "adminStudentsSection") loadAdminStudents();
         if (b.dataset.panel === "adminSettingsSection") loadAdminSettings();
+        if (b.dataset.panel === "studentSettingsSection") loadStudentSettings();
         window.scrollTo({ top: 0, behavior: "smooth" });
       };
     });
@@ -1052,7 +1142,7 @@ async function loadAdminStudents() {
     $("pendingRequests").innerHTML = pending_requests.length
       ? pending_requests.map((st) =>
         `<div class="quiz-item"><div><h3>${esc(st.display_name)}</h3>
-         <div class="quiz-meta">User ID: ${esc(st.username)}<br>Email: ${esc(st.email || "-")}<br>Contact: ${esc(st.contact_number || "-")}<br>Branch / Class: ${esc(st.branch || "-")} / ${esc(st.class_name || "-")}` +
+         <div class="quiz-meta">Username (User ID / PRN): <b>${esc(st.username)}</b><br>Password: &bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull; (hidden)<br>Email: ${esc(st.email || "-")}<br>Contact: ${esc(st.contact_number || "-")}<br>Branch / Class: ${esc(st.branch || "-")} / ${esc(st.class_name || "-")}` +
         `${st.created_at ? "<br>Requested " + new Date(st.created_at).toLocaleString() : ""}</div></div>
          <div class="quiz-actions">
          <button class="btn primary" type="button" data-approve="${esc(st.username)}">Approve</button>
@@ -1072,8 +1162,9 @@ async function loadAdminStudents() {
     $("allStudentsHeading").textContent =
       `All Students (Approved) — ${approvedStudents.length}`;
     $("studentList").innerHTML = approvedStudents.length
-      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID (PRN)</th><th>Email</th><th>Contact Number</th><th>Branch</th><th>Class</th><th>Status</th><th>Actions</th></tr>` +
-        approvedStudents.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td>${esc(st.username)}</td>` +
+      ? `<div class="table-wrap"><table><tr><th>Student</th><th>Username (User ID / PRN)</th><th>Password</th><th>Email</th><th>Contact Number</th><th>Branch</th><th>Class</th><th>Status</th><th>Actions</th></tr>` +
+        approvedStudents.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td><b>${esc(st.username)}</b></td>` +
+          `<td title="Passwords are stored encrypted and cannot be shown. Use Edit to set a new password.">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</td>` +
           `<td>${esc(st.email || "-")}</td><td>${esc(st.contact_number || "-")}</td><td>${esc(st.branch || "-")}</td><td>${esc(st.class_name || "-")}</td><td>${esc(st.status)}</td>` +
           `<td><div class="student-actions">` +
           `<button class="btn secondary" type="button" data-student-info="${esc(st.username)}">View</button>` +
@@ -1145,18 +1236,35 @@ function showEditStudent(username) {
     st.branch, BRANCH_OPTIONS);
   setCohortValue("editStudentClass", "editStudentClassOther",
     st.class_name, CLASS_OPTIONS);
+  $("editStudentNewPassword").value = "";
+  $("editStudentConfirmPassword").value = "";
   $("editStudentError").classList.add("hidden");
   $("editStudentForm").classList.remove("hidden");
   $("editStudentForm").scrollIntoView({ behavior: "smooth" });
 }
 $("cancelEditStudentBtn").onclick = () => {
   editingStudentUsername = null;
+  $("editStudentNewPassword").value = "";
+  $("editStudentConfirmPassword").value = "";
   $("editStudentForm").classList.add("hidden");
 };
 $("editStudentForm").onsubmit = async (e) => {
   e.preventDefault();
   if (!editingStudentUsername) return;
   $("editStudentError").classList.add("hidden");
+  const newPassword = $("editStudentNewPassword").value;
+  const confirmPassword = $("editStudentConfirmPassword").value;
+  if (newPassword || confirmPassword) {
+    const problem = newPassword.length < 8
+      ? "New password must be at least 8 characters."
+      : newPassword !== confirmPassword
+        ? "New password and confirm password do not match." : "";
+    if (problem) {
+      $("editStudentError").textContent = problem;
+      $("editStudentError").classList.remove("hidden");
+      return;
+    }
+  }
   try {
     const res = await api(
       `/api/admin/students/${encodeURIComponent(editingStudentUsername)}`,
@@ -1166,7 +1274,11 @@ $("editStudentForm").onsubmit = async (e) => {
         contact_number: $("editStudentContact").value.trim(),
         branch: cohortValue("editStudentBranch", "editStudentBranchOther"),
         class_name: cohortValue("editStudentClass", "editStudentClassOther"),
+        new_password: newPassword,
+        confirm_new_password: confirmPassword,
       })});
+    $("editStudentNewPassword").value = "";
+    $("editStudentConfirmPassword").value = "";
     editingStudentUsername = null;
     $("editStudentForm").classList.add("hidden");
     showAdminStudentsMsg(res.message);
@@ -1480,6 +1592,46 @@ function updateQuizSummary() {
 syncTotalFromPerQuestion();
 updateQuizSummary();
 
+// After a quiz is published, clear the whole Create Quiz form back to
+// its defaults so the Admin can immediately create the next quiz.
+// The published message (with the access code) is intentionally kept.
+function resetCreateQuizForm() {
+  $("quizTitleInput").value = "";
+  $("notes").value = "";
+  $("notes").oninput();
+  $("fileInput").value = "";
+  $("uploadStatus").textContent = "";
+  $("uploadStatus").classList.add("hidden");
+  difficulty = "medium";
+  document.querySelectorAll("#difficulty button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.value === difficulty));
+  $("count").value = "10";
+  $("timer").value = "30";
+  $("timer").disabled = false;
+  $("totalTime").value = "5";
+  $("totalTime").disabled = false;
+  $("perQuestionTimer").value = "1";
+  $("proctored").value = "1";
+  $("allowPrevious").value = "0";
+  $("shuffle").value = "1";
+  [["quizBranch", "quizBranchSummary", "All Branches", "quizBranchDropdown"],
+   ["quizClass", "quizClassSummary", "All Classes", "quizClassDropdown"],
+  ].forEach(([containerId, summaryId, allLabel, dropdownId]) => {
+    document.querySelectorAll(`#${containerId} input[type="checkbox"]`)
+      .forEach((b) => { b.checked = b.value === allLabel; });
+    $(summaryId).textContent = allLabel;
+    $(dropdownId).removeAttribute("open");
+  });
+  $("quizStartAt").value = "";
+  $("quizEndAt").value = "";
+  $("analysis").innerHTML = "";
+  $("analysis").classList.add("hidden");
+  $("advancedOptions").removeAttribute("open");
+  lastTimeField = "timer";
+  syncTotalFromPerQuestion();
+  updateQuizSummary();
+}
+
 $("generateBtn").onclick = async () => {
   // If the Admin last typed the total time, apply it before publishing.
   if (lastTimeField === "totalTime") syncPerQuestionFromTotal();
@@ -1523,6 +1675,7 @@ $("generateBtn").onclick = async () => {
       `Give this code to your students. After logging in, they must enter it to start the quiz.`;
     $("publishedMsg").classList.remove("hidden");
     bindCopyButtons();
+    resetCreateQuizForm();
     loadQuizLists();
     $("publishedMsg").scrollIntoView({ behavior: "smooth", block: "center" });
   } catch (e) {
@@ -1869,7 +2022,8 @@ async function showStudentDetail(username, scroll = true) {
     const st = data.student;
     $("studentDetailTitle").textContent = st.display_name || st.username;
     $("studentDetailInfo").innerHTML =
-      `<div class="quiz-meta">User ID (PRN): <b>${esc(st.username)}</b><br>` +
+      `<div class="quiz-meta">Username (User ID / PRN): <b>${esc(st.username)}</b><br>` +
+      `Password: &bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull; (hidden for security - use Edit in Student Accounts to set a new password)<br>` +
       `Email: ${esc(st.email || "-")}<br>Contact: ${esc(st.contact_number || "-")}<br>Branch / Class: <b>${esc(st.branch || "-")} / ${esc(st.class_name || "-")}</b><br>Status: ${esc(st.status)}` +
       `${st.created_at ? `<br>Account created: ${new Date(st.created_at).toLocaleString()}` : ""}<br>` +
       `Total quizzes attempted: <b>${data.attempts.length}</b> &middot; ` +
