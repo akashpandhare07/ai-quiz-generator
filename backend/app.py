@@ -55,6 +55,10 @@ API:
                             proof, captured only when a warning occurs
                             (student, quiz must be unlocked)
   GET  /api/admin/warnings  warning photo proof list (admin)
+  GET  /api/admin/notifications?since_warning_id=N
+                            notification counts for the Admin bell:
+                            pending account requests + warnings newer
+                            than N (admin; polled by the browser)
   GET  /api/admin/students/<username>  one student: info, every quiz
                             attempted with marks, warning proof (admin)
 
@@ -331,6 +335,19 @@ def admin_students():
         "students": students,
         "pending_requests": [s for s in students if s["status"] == "pending"],
     })
+
+
+@app.get("/api/admin/notifications")
+@login_required("admin")
+def admin_notifications():
+    """Counts for the Admin notification bell (polled by the browser).
+
+    pending_requests: student account requests awaiting approval.
+    new_warnings: warning events with id greater than the
+    since_warning_id the Admin last saw in Warning Proof.
+    """
+    return jsonify(database.notification_counts(
+        request.args.get("since_warning_id", 0)))
 
 
 @app.put("/api/admin/students/<username>")

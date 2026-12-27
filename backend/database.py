@@ -693,6 +693,37 @@ def list_warning_events(limit=100, student=None):
     return events
 
 
+def notification_counts(since_warning_id=0):
+    """Admin notification counts: pending account requests + new warnings.
+
+    A warning is "new" when its id is greater than the last warning id
+    the Admin has already seen in the Warning Proof panel (the browser
+    remembers that id and sends it back on each poll).
+    """
+    try:
+        since = max(0, int(since_warning_id or 0))
+    except (TypeError, ValueError):
+        since = 0
+    with _connect() as conn:
+        pending = conn.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE role = 'student'"
+            " AND status = 'pending' AND deleted_at IS NULL"
+        ).fetchone()["n"]
+        row = conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " COALESCE(MAX(id), 0) AS latest_id,"
+            " SUM(CASE WHEN id > ? THEN 1 ELSE 0 END) AS new_count"
+            " FROM warning_events", (since,)).fetchone()
+    new_warnings = int(row["new_count"] or 0)
+    return {
+        "pending_requests": int(pending),
+        "new_warnings": new_warnings,
+        "total_warnings": int(row["total"] or 0),
+        "latest_warning_id": int(row["latest_id"] or 0),
+        "total": int(pending) + new_warnings,
+    }
+
+
 def recent_attempts(limit=10, student=None):
     # Join quiz + user so the Admin sees who attempted which quiz, when
     # it was submitted, the score and the proctoring warnings.
