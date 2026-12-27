@@ -243,9 +243,15 @@ def init_db():
                 expires_at REAL NOT NULL,
                 attempts INTEGER DEFAULT 0,
                 created_at REAL NOT NULL,
-                used_at REAL
+                used_at REAL,
+                purpose TEXT DEFAULT 'forgot'
             )"""
         )
+        # OTP purpose separation: a Forgot-Password code must not work
+        # for Admin/Student Settings password change, and vice versa.
+        _add_column_if_missing(
+            conn, "password_reset_codes", "purpose",
+            "TEXT DEFAULT 'forgot'")
         conn.execute("UPDATE users SET status = 'approved'"
                      " WHERE status IS NULL OR status = ''")
         conn.execute("UPDATE users SET session_version = 0"
@@ -453,8 +459,13 @@ class InvalidCurrentPasswordError(Exception):
     """Raised when Admin Settings is saved with a wrong password."""
 
 
+class InvalidOtpError(Exception):
+    """Raised when a settings password-change OTP is wrong/expired."""
+
+
 def update_admin_account(current_username, current_password,
-                         new_username, new_email, new_password=None):
+                         new_username, new_email, new_password=None,
+                         otp_code=None):
     """Admin changes their own username/email and optionally password.
 
     The current password must be correct. Raises
@@ -463,6 +474,12 @@ def update_admin_account(current_username, current_password,
     account (login accepts username OR email, so neither may match
     another account's username or email). Returns the updated user,
     or None if the Admin account no longer exists.
+
+    Changing the password additionally requires a valid OTP sent to
+    the Admin's registered email (purpose 'admin-settings'); it is
+    verified and consumed in this same transaction, after the
+    current-password and collision checks, so a failed save does not
+    burn the code. Username/email-only changes need no OTP.
 
     For a seeded Admin (primary/demo) the new username - and that the
     password was changed here - is remembered in app_settings so
@@ -494,6 +511,12 @@ def update_admin_account(current_username, current_password,
                 raise ValueError(
                     f"This {label} is already used by another account.")
         if new_password:
+            if not _verify_otp(conn, row["id"], otp_code,
+                               "admin-settings"):
+                conn.commit()  # persist the wrong-guess attempt count
+                raise InvalidOtpError(
+                    "The OTP is invalid or has expired. Please request "
+                    "a new OTP and try again.")
             conn.execute(
                 "UPDATE users SET username = ?, email = ?,"
                 " password_hash = ?,"
@@ -569,24 +592,123 @@ def find_password_reset_user(identifier, role=None):
             "email": row["email"]}
 
 
-def create_password_reset_code(user_id, code):
-    """Store a hashed OTP, invalidating any earlier unused code."""
+def create_password_reset_code(user_id, code, purpose="forgot"):
+    """Store a hashed OTP for one purpose, invalidating earlier ones.
+
+    Purposes: 'forgot' (Forgot Password), 'admin-settings' and
+    'student-settings' (own password change while logged in). A code
+    only ever works for its own purpose.
+    """
     now = time.time()
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "UPDATE password_reset_codes SET used_at = ?"
-            " WHERE user_id = ? AND used_at IS NULL", (now, user_id))
+            " WHERE user_id = ? AND used_at IS NULL"
+            " AND COALESCE(purpose, 'forgot') = ?",
+            (now, user_id, purpose))
         # Opportunistic cleanup so the table cannot grow unbounded.
         conn.execute(
             "DELETE FROM password_reset_codes WHERE expires_at < ?",
             (now - 86400,))
         conn.execute(
             "INSERT INTO password_reset_codes"
-            " (user_id, code_hash, expires_at, attempts, created_at)"
-            " VALUES (?, ?, ?, 0, ?)",
+            " (user_id, code_hash, expires_at, attempts, created_at,"
+            " purpose) VALUES (?, ?, ?, 0, ?, ?)",
             (user_id, _hash_password(code),
-             now + RESET_CODE_TTL_SECONDS, now))
+             now + RESET_CODE_TTL_SECONDS, now, purpose))
+
+
+def _verify_otp(conn, user_id, code, purpose):
+    """Verify + consume an OTP inside the caller's transaction.
+
+    True only for a correct, unexpired, unused code of this purpose.
+    Wrong guesses count toward the cap; a correct code is consumed
+    (and every other outstanding code for the account dies too, so a
+    password change leaves no live OTP behind).
+    """
+    now = time.time()
+    row = conn.execute(
+        "SELECT id, code_hash, expires_at, attempts"
+        " FROM password_reset_codes"
+        " WHERE user_id = ? AND used_at IS NULL"
+        " AND COALESCE(purpose, 'forgot') = ?"
+        " ORDER BY id DESC LIMIT 1", (user_id, purpose)).fetchone()
+    if not row:
+        check_password_hash(_DUMMY_HASH, code or "")
+        return False
+    if row["expires_at"] < now \
+            or (row["attempts"] or 0) >= RESET_CODE_MAX_ATTEMPTS:
+        conn.execute(
+            "UPDATE password_reset_codes SET used_at = ? WHERE id = ?",
+            (now, row["id"]))
+        return False
+    if not check_password_hash(row["code_hash"], code or ""):
+        attempts = (row["attempts"] or 0) + 1
+        conn.execute(
+            "UPDATE password_reset_codes SET attempts = ?,"
+            " used_at = CASE WHEN ? >= ? THEN ? ELSE used_at END"
+            " WHERE id = ?",
+            (attempts, attempts, RESET_CODE_MAX_ATTEMPTS, now,
+             row["id"]))
+        return False
+    conn.execute(
+        "UPDATE password_reset_codes SET used_at = ?"
+        " WHERE user_id = ? AND used_at IS NULL", (now, user_id))
+    return True
+
+
+def get_otp_account(username):
+    """Internal: id/email for sending a settings OTP (never to client
+    beyond a masked email). None if no such approved account."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, username, role, display_name, email FROM users"
+            " WHERE username = ? COLLATE NOCASE AND deleted_at IS NULL"
+            " AND status = 'approved'", (username,)).fetchone()
+    if not row:
+        return None
+    return {"id": row["id"], "username": row["username"],
+            "role": row["role"], "display_name": row["display_name"],
+            "email": row["email"]}
+
+
+def change_own_password(username, role, current_password, new_password,
+                        otp_code, purpose):
+    """Logged-in user changes their own password with email OTP.
+
+    Current password AND a valid OTP (sent to the registered email,
+    purpose-separated) are both required. Returns the updated public
+    user (session_version bumped: other logins are signed out), or
+    None if the account no longer exists. Raises
+    InvalidCurrentPasswordError / InvalidOtpError.
+    """
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, username, password_hash FROM users"
+            " WHERE username = ? COLLATE NOCASE AND role = ?"
+            " AND deleted_at IS NULL AND status = 'approved'",
+            (username, role)).fetchone()
+        if not row:
+            return None
+        if not check_password_hash(row["password_hash"],
+                                   current_password or ""):
+            raise InvalidCurrentPasswordError(
+                "Current password is incorrect.")
+        if not _verify_otp(conn, row["id"], otp_code, purpose):
+            conn.commit()  # persist the wrong-guess attempt count
+            raise InvalidOtpError(
+                "The OTP is invalid or has expired. Please request "
+                "a new OTP and try again.")
+        conn.execute(
+            "UPDATE users SET password_hash = ?,"
+            " session_version = COALESCE(session_version, 0) + 1"
+            " WHERE id = ?",
+            (_hash_password(new_password), row["id"]))
+        _set_setting(conn, "password_overridden:"
+                     + row["username"].lower(), "1")
+    return get_user(row["username"])
 
 
 def reset_password_with_code(identifier, role, code, new_password):
@@ -610,6 +732,7 @@ def reset_password_with_code(identifier, role, code, new_password):
             "SELECT id, code_hash, expires_at, attempts"
             " FROM password_reset_codes"
             " WHERE user_id = ? AND used_at IS NULL"
+            " AND COALESCE(purpose, 'forgot') = 'forgot'"
             " ORDER BY id DESC LIMIT 1", (user["id"],)).fetchone()
         if not row:
             check_password_hash(_DUMMY_HASH, code or "")
@@ -739,9 +862,16 @@ def list_students(status=None):
 
 
 def update_student(username, display_name, email=None, contact_number=None,
-                   branch=None, class_name=None):
-    """Admin edits student info. Returns updated user or None.
-    Raises ValueError if the new email collides with another account."""
+                   branch=None, class_name=None, new_password=None):
+    """Admin edits student info, optionally resetting the password.
+
+    The current password is stored only as a hash and can never be
+    shown; new_password (when given) replaces it, bumps
+    session_version so the student's existing logins are signed out,
+    and is remembered so restart seeding does not revert a seeded
+    (group-member) student to the env password. Returns the updated
+    user or None. Raises ValueError if the new email collides with
+    another account."""
     email = (email or "").strip().lower() or None
     contact_number = (contact_number or "").strip() or None
     branch = (branch or "").strip() or None
@@ -760,11 +890,30 @@ def update_student(username, display_name, email=None, contact_number=None,
                 (row["id"], email, email)).fetchone():
             raise ValueError(
                 "This email is already registered with another account.")
-        conn.execute(
-            "UPDATE users SET display_name = ?, email = ?,"
-            " contact_number = ?, branch = ?, class_name = ? WHERE id = ?",
-            (display_name, email, contact_number, branch, class_name,
-             row["id"]))
+        if new_password:
+            conn.execute(
+                "UPDATE users SET display_name = ?, email = ?,"
+                " contact_number = ?, branch = ?, class_name = ?,"
+                " password_hash = ?,"
+                " session_version = COALESCE(session_version, 0) + 1"
+                " WHERE id = ?",
+                (display_name, email, contact_number, branch, class_name,
+                 _hash_password(new_password), row["id"]))
+            _set_setting(conn, "password_overridden:"
+                         + row["username"].lower(), "1")
+            # Any outstanding Forgot-Password OTP dies with the old
+            # password.
+            conn.execute(
+                "UPDATE password_reset_codes SET used_at = ?"
+                " WHERE user_id = ? AND used_at IS NULL",
+                (time.time(), row["id"]))
+        else:
+            conn.execute(
+                "UPDATE users SET display_name = ?, email = ?,"
+                " contact_number = ?, branch = ?, class_name = ?"
+                " WHERE id = ?",
+                (display_name, email, contact_number, branch, class_name,
+                 row["id"]))
     return get_user(row["username"])
 
 

@@ -60,6 +60,17 @@ API:
                             student account request for Admin approval
   POST /api/admin/students  create an approved student (admin)
   GET  /api/admin/students  all students + signup requests (admin)
+  POST /api/admin/settings/send-otp  email OTP to registered Admin
+                             email (current password required)
+  POST /api/student/change-password/send-otp  email OTP to the
+                             student's registered email (current
+                             password required)
+  POST /api/student/change-password  {current_password, new_password,
+                             confirm_password, otp_code} student
+                             changes own password (OTP required)
+  PUT  /api/admin/students/<username>  edit student info; optional
+                             new_password resets the student's password
+                             (current password is hashed, never shown)
   DELETE /api/admin/students/<username>  remove a student account
                             (admin; login blocked, past attempts and
                             warning photo proof kept in history)
@@ -358,14 +369,168 @@ def me():
     return jsonify({"user": current_user()})
 
 
+def _mask_email(email):
+    local, _, domain = (email or "").partition("@")
+    if not domain:
+        return email or ""
+    return (local[:1] + "***@" + domain) if local else "***@" + domain
+
+
+def _deliver_settings_code_email(user, code, label):
+    """Email a settings password-change OTP synchronously.
+
+    The user is logged in and asked for it, so (unlike Forgot
+    Password) delivery failure is reported honestly. Returns the
+    _send_email status. Never logs the code.
+    """
+    return _send_email(
+        user["email"],
+        f"AI Quiz Generator: your {label} password change code",
+        f"Hello {user['display_name'] or user['username']},\n\n"
+        f"Your {label} password change code is: {code}\n\n"
+        "Enter this code in Settings within 10 minutes to confirm "
+        "changing your password. The code can be used only once.\n\n"
+        "If you did not request this, ignore this email and do not "
+        "share the code with anyone - your password has not been "
+        "changed.\n")
+
+
+def _send_settings_otp(role, purpose, label):
+    """Shared Admin/Student Settings OTP sender.
+
+    Current password is required first; the OTP goes only to the
+    email already registered on the account (never to a newly typed
+    address, so a hijacked session cannot redirect it).
+    """
+    user = current_user()
+    data = request.get_json(silent=True) or {}
+    current_password = data.get("current_password") or ""
+    if not current_password:
+        return jsonify({"error": "Please enter your current password "
+                        "first, then request the OTP."}), 400
+    rate_key = f"settings-otp-pw:{_client_ip()}:{user['username']}"
+    if _rate_limited(rate_key, 10, 300):
+        return jsonify({"error": "Too many incorrect current-password "
+                        "attempts. Please wait 5 minutes and try "
+                        "again."}), 429
+    verified = database.authenticate(user["username"], current_password)
+    if not verified or verified["role"] != role:
+        _rate_hit(rate_key)
+        return jsonify({"error": "Current password is incorrect."}), 403
+    _rate_clear(rate_key)
+    account = database.get_otp_account(user["username"])
+    if not account or not account.get("email"):
+        hint = ("Please save your email in Admin Settings first "
+                "(username/email-only change), then request the OTP."
+                if role == "admin" else
+                "Please ask your Admin to add your email address "
+                "(Student Accounts > Edit), then request the OTP.")
+        return jsonify({"error": "No registered email is saved on "
+                        "your account, so an OTP cannot be sent. "
+                        + hint}), 400
+    id_key = f"settings-otp:{_client_ip()}:{user['username'].lower()}"
+    ip_key = f"settings-otp-ip:{_client_ip()}"
+    if _rate_limited(id_key, 5, 3600) or _rate_limited(ip_key, 20, 3600):
+        return jsonify({"error": "Too many OTP requests. Please wait "
+                        "some time and try again."}), 429
+    _rate_hit(id_key)
+    _rate_hit(ip_key)
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    database.create_password_reset_code(account["id"], code,
+                                        purpose=purpose)
+    status = _deliver_settings_code_email(account, code, label)
+    if status != "sent":
+        print(f"WARNING: settings OTP email not delivered ({status}). "
+              "Check SMTP_* settings.")
+        return jsonify({"error": "OTP email could not be sent. "
+                        "Please check the server email (SMTP) "
+                        "settings and try again."}), 502
+    return jsonify({
+        "message": f"OTP sent to your registered email "
+                   f"{_mask_email(account['email'])}. It is valid for "
+                   "10 minutes. Please also check the spam folder.",
+        "email_masked": _mask_email(account["email"])})
+
+
+@app.post("/api/admin/settings/send-otp")
+@login_required("admin")
+def admin_settings_send_otp():
+    return _send_settings_otp("admin", "admin-settings", "Admin")
+
+
+@app.post("/api/student/change-password/send-otp")
+@login_required("student")
+def student_change_password_send_otp():
+    return _send_settings_otp("student", "student-settings", "Student")
+
+
+@app.post("/api/student/change-password")
+@login_required("student")
+def student_change_password():
+    """Student changes own password: current password + email OTP.
+
+    (Admin resetting a student's password from Student Accounts
+    does not need the student's OTP - that is a different endpoint.)
+    """
+    user = current_user()
+    data = request.get_json(silent=True) or {}
+    current_password = data.get("current_password") or ""
+    new_password = data.get("new_password") or ""
+    confirm = data.get("confirm_password")
+    otp_code = re.sub(r"\D", "", str(data.get("otp_code") or ""))[:6]
+    if not current_password:
+        return jsonify({"error": "Please enter your current "
+                        "password."}), 400
+    if len(new_password) < 8:
+        return jsonify({"error": "New password must be at least "
+                        "8 characters."}), 400
+    if confirm is not None and confirm != new_password:
+        return jsonify({"error": "New password and confirm password "
+                        "do not match."}), 400
+    if new_password == current_password:
+        return jsonify({"error": "New password must be different "
+                        "from the current password."}), 400
+    if len(otp_code) != 6:
+        return jsonify({"error": "Please enter the 6-digit OTP sent "
+                        "to your registered email. Click Send OTP "
+                        "first if you have not received one."}), 400
+    rate_key = f"student-settings:{_client_ip()}:{user['username']}"
+    if _rate_limited(rate_key, 10, 600):
+        return jsonify({"error": "Too many incorrect attempts. "
+                        "Please wait 10 minutes and try again."}), 429
+    try:
+        updated = database.change_own_password(
+            user["username"], "student", current_password,
+            new_password, otp_code, "student-settings")
+    except database.InvalidCurrentPasswordError:
+        _rate_hit(rate_key)
+        return jsonify({"error": "Current password is incorrect."}), 403
+    except database.InvalidOtpError as exc:
+        _rate_hit(rate_key)
+        return jsonify({"error": str(exc)}), 400
+    if not updated:
+        session.clear()
+        return jsonify({"error": "Account not found. Please log in "
+                        "again."}), 404
+    _rate_clear(rate_key)
+    session["user"] = updated
+    return jsonify({
+        "user": updated,
+        "message": "Password changed successfully. Use your new "
+                   "password from your next login; other logins are "
+                   "signed out."})
+
+
 @app.put("/api/admin/settings")
 @login_required("admin")
 def admin_settings():
     """Admin changes their own username/email and optionally password.
 
     The current password is required (rate-limited like login), the
-    new password is optional (blank = keep current), and the session
-    is updated so the Admin stays logged in under the new username.
+    new password is optional (blank = keep current), and changing
+    the password additionally requires the OTP emailed to the
+    registered Admin email (POST /api/admin/settings/send-otp).
+    The session is updated so the Admin stays logged in.
     """
     user = current_user()
     data = request.get_json(silent=True) or {}
@@ -386,6 +551,12 @@ def admin_settings():
     if new_password and new_password == current_password:
         return jsonify({"error": "New password must be different from "
                         "the current password."}), 400
+    otp_code = re.sub(r"\D", "", str(data.get("otp_code") or ""))[:6]
+    if new_password and len(otp_code) != 6:
+        return jsonify({"error": "OTP is required to change your "
+                        "password. Click Send OTP, then enter the "
+                        "6-digit code sent to your registered "
+                        "email."}), 400
     rate_key = f"admin-settings:{_client_ip()}:{user['username']}"
     if _rate_limited(rate_key, 10, 300):
         return jsonify({"error": "Too many incorrect current-password "
@@ -393,10 +564,13 @@ def admin_settings():
     try:
         updated = database.update_admin_account(
             user["username"], current_password, username, email,
-            new_password or None)
+            new_password or None, otp_code=otp_code or None)
     except database.InvalidCurrentPasswordError:
         _rate_hit(rate_key)
         return jsonify({"error": "Current password is incorrect."}), 403
+    except database.InvalidOtpError as exc:
+        _rate_hit(rate_key)
+        return jsonify({"error": str(exc)}), 400
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     if not updated:
@@ -694,8 +868,23 @@ def admin_notifications():
 @app.put("/api/admin/students/<username>")
 @login_required("admin")
 def admin_update_student(username):
-    """Admin edits a student's name, email, contact, branch and class."""
+    """Admin edits a student's name, email, contact, branch and class.
+
+    Optionally resets the student's password: new_password +
+    confirm_new_password (both blank = keep the current password).
+    The current password is stored only as a hash, so it is never
+    shown anywhere; a reset signs the student out everywhere.
+    """
     data = request.get_json(silent=True) or {}
+    new_password = data.get("new_password") or ""
+    confirm_password = data.get("confirm_new_password") or ""
+    if new_password or confirm_password:
+        if len(new_password) < 8:
+            return jsonify({"error": "New password must be at least "
+                            "8 characters."}), 400
+        if new_password != confirm_password:
+            return jsonify({"error": "New password and confirm password "
+                            "do not match."}), 400
     # Reuse validation with a dummy password/username (not changed here).
     data = {**data, "username": username, "password": "unused-password"}
     fields, error = _validate_student_fields(data, email_required=False)
@@ -705,14 +894,19 @@ def admin_update_student(username):
         student = database.update_student(
             username, fields["name"], email=fields["email"],
             contact_number=fields["contact_number"],
-            branch=fields["branch"], class_name=fields["class_name"])
+            branch=fields["branch"], class_name=fields["class_name"],
+            new_password=new_password or None)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     if not student:
         return jsonify({"error": "Student not found."}), 404
-    return jsonify({"student": student,
-                    "message": f"Student updated: {student['display_name']} "
-                               f"({student['username']})."})
+    message = (f"Student updated: {student['display_name']} "
+               f"(username: {student['username']}).")
+    if new_password:
+        message += (" Password changed - give the student the new "
+                    "password; their existing logins are signed out.")
+    return jsonify({"student": student, "message": message,
+                    "password_changed": bool(new_password)})
 
 
 @app.delete("/api/admin/students/<username>")
