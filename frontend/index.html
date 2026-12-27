@@ -10,18 +10,65 @@
 <header class="topbar">
   <div class="brand"><span class="logo">Q</span> AI Quiz Generator</div>
   <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Checking server...</span>
+  <span id="userBadge" class="user-badge hidden"></span>
+  <button id="logoutBtn" class="ghost hidden" type="button">Logout</button>
   <button id="themeBtn" class="ghost" type="button">Dark</button></div>
 </header>
 
 <main class="container">
   <section class="hero">
     <h1>AI Quiz Generator from Notes</h1>
-    <p>Paste your study notes and get an instant multiple-choice quiz with automatic evaluation.</p>
-    <ol class="steps"><li class="active">1. Add Notes</li><li>2. Attempt Quiz</li><li>3. View Result</li></ol>
+    <p>The Admin adds notes and publishes a quiz with a unique access code. Students log in, enter the code given by the Admin, and attempt it in Proctored Mode.</p>
+    <ol class="steps" id="steps"><li class="active">1. Login</li><li>2. Add Notes / Choose Quiz</li><li>3. Attempt Quiz</li><li>4. View Result</li></ol>
   </section>
 
-  <section id="inputSection" class="card">
-    <h2>Your Notes</h2>
+  <section id="loginSection" class="card login-card">
+    <h2 id="loginTitle">Admin Login</h2>
+    <p class="muted" id="loginSubtitle">Admins add notes and generate quizzes for students.</p>
+    <div class="segmented login-tabs" id="loginTabs">
+      <button type="button" data-role="admin" class="active">Admin Login</button>
+      <button type="button" data-role="student">Student Login</button>
+    </div>
+    <form id="loginForm" autocomplete="on">
+      <label class="field-label" for="username">Username</label>
+      <input id="username" class="text-input" type="text" autocomplete="username" placeholder="Enter username" required>
+      <label class="field-label" for="password">Password</label>
+      <input id="password" class="text-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
+      <p id="loginError" class="error hidden"></p>
+      <button id="loginBtn" class="btn primary big" type="submit">Login as Admin</button>
+    </form>
+    <div class="demo-box">
+      <strong>Demo accounts</strong>
+      <p>Admin &mdash; username: <b>admin</b> &nbsp; password: <b>admin123</b></p>
+      <p>Student &mdash; username: <b>student</b> &nbsp; password: <b>student123</b></p>
+      <button id="fillDemoBtn" class="btn secondary" type="button">Fill Demo Admin Login</button>
+    </div>
+  </section>
+
+  <section id="studentSection" class="card hidden">
+    <div class="row space"><h2>Available Quizzes</h2>
+      <button id="refreshQuizzesBtn" class="btn secondary" type="button">Refresh</button></div>
+    <p class="muted">Choose a quiz published by your Admin. Before starting, you must enter the quiz access code given by your Admin. Proctored Mode settings are fixed by the Admin.</p>
+    <div id="quizList"></div>
+  </section>
+
+  <section id="codeSection" class="card login-card hidden">
+    <h2>Enter Quiz Access Code</h2>
+    <p class="muted">Quiz: <b id="codeQuizTitle"></b></p>
+    <p class="muted">Enter the access code given by your Admin to start this quiz.</p>
+    <form id="codeForm" autocomplete="off">
+      <label class="field-label" for="accessCode">Quiz Access Code</label>
+      <input id="accessCode" class="text-input code-input" type="text" placeholder="e.g. AB3D-EF7H" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+      <p id="codeError" class="error hidden"></p>
+      <button id="startWithCodeBtn" class="btn primary big" type="submit">Start Quiz</button>
+      <button id="cancelCodeBtn" class="btn secondary big" type="button">Cancel</button>
+    </form>
+  </section>
+
+  <section id="inputSection" class="card hidden">
+    <h2>Admin Panel &mdash; Add Notes</h2>
+    <label class="field-label" for="quizTitleInput">Quiz Title</label>
+    <input id="quizTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g. Photosynthesis Quiz">
     <textarea id="notes" rows="9" placeholder="Paste your notes here (at least 5-6 complete sentences)..."></textarea>
     <div class="row wrap">
       <label class="btn secondary">Upload .txt<input id="fileInput" type="file" accept=".txt" hidden></label>
@@ -48,10 +95,18 @@
         <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
     </div>
     <p class="muted proctor-note">Proctored Mode: the quiz opens in fullscreen with a live camera and microphone preview.
-    Tab switching, leaving fullscreen, or turning the camera/microphone off gives a warning; 3 warnings auto-submit the quiz.
+    AI detection in the student's browser warns if a second person or a mobile phone is seen in the camera, or if no face is detected.
+    Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning; 3 warnings auto-submit the quiz.
     Copy, paste and right-click are disabled during the quiz. Nothing is recorded or uploaded.</p>
     <p id="error" class="error hidden"></p>
-    <button id="generateBtn" class="btn primary big" type="button">Generate Quiz</button>
+    <div id="publishedMsg" class="success-box hidden"></div>
+    <button id="generateBtn" class="btn primary big" type="button">Generate &amp; Publish Quiz</button>
+  </section>
+
+  <section id="adminQuizzesSection" class="card hidden">
+    <div class="row space"><h2>Published Quizzes</h2>
+      <button id="refreshAdminQuizzesBtn" class="btn secondary" type="button">Refresh</button></div>
+    <div id="adminQuizList"></div>
   </section>
 
   <section id="quizSection" class="card hidden">
@@ -62,6 +117,7 @@
         <span id="warningCount" class="warning-count">Warnings: 0 / 3</span>
         <span id="cameraStatus" class="muted">Camera: starting...</span>
         <span id="micStatus" class="muted">Microphone: starting...</span>
+        <span id="detectionStatus" class="muted">AI proctoring: starting detection...</span>
         <span class="mic-level"><span id="micLevelBar"></span></span>
         <small class="muted">Live preview only. Nothing is recorded or uploaded.</small>
       </div>
@@ -102,6 +158,7 @@
     <div id="history"></div>
   </section>
 </main>
-<script src="/js/app.js?v=3"></script>
+<script src="/js/proctor-detection.js?v=1"></script>
+<script src="/js/app.js?v=6"></script>
 </body>
 </html>
