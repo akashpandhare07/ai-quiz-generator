@@ -44,13 +44,30 @@
         <select id="timer"><option value="0">No timer</option><option value="30">30 sec / question</option><option value="60">60 sec / question</option></select></div>
       <div><label>Shuffle Questions</label>
         <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
+      <div><label>Proctored Mode</label>
+        <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
     </div>
+    <p class="muted proctor-note">Proctored Mode: the quiz opens in fullscreen with a live camera and microphone preview.
+    Tab switching, leaving fullscreen, or turning the camera/microphone off gives a warning; 3 warnings auto-submit the quiz.
+    Copy, paste and right-click are disabled during the quiz. Nothing is recorded or uploaded.</p>
     <p id="error" class="error hidden"></p>
     <button id="generateBtn" class="btn primary big" type="button">Generate Quiz</button>
   </section>
 
   <section id="quizSection" class="card hidden">
     <div class="row space"><h2 id="quizTitle">Quiz</h2><span id="timerDisplay" class="timer hidden"></span></div>
+    <div id="proctorBar" class="proctor-bar hidden">
+      <div class="proctor-info">
+        <span class="proctor-badge">&#128274; Proctored Mode</span>
+        <span id="warningCount" class="warning-count">Warnings: 0 / 3</span>
+        <span id="cameraStatus" class="muted">Camera: starting...</span>
+        <span id="micStatus" class="muted">Microphone: starting...</span>
+        <span class="mic-level"><span id="micLevelBar"></span></span>
+        <small class="muted">Live preview only. Nothing is recorded or uploaded.</small>
+      </div>
+      <video id="cameraPreview" autoplay muted playsinline></video>
+    </div>
+    <p id="proctorWarning" class="proctor-warning hidden" role="alert"></p>
     <div class="progress"><div id="progressBar"></div></div>
     <p id="questionMeta" class="muted"></p>
     <h3 id="questionText"></h3>
@@ -64,7 +81,10 @@
   </section>
 
   <section id="resultSection" class="card hidden">
-    <h2>Result</h2>
+    <div class="row space">
+      <h2>Result</h2>
+      <button id="homeBtnTop" class="btn primary" type="button">&#8592; Back to Home</button>
+    </div>
     <div class="result-head">
       <div class="score-ring"><span id="scorePercent">0%</span><small id="scoreGrade"></small></div>
       <div id="scoreSummary" class="summary"></div>
@@ -73,7 +93,7 @@
     <div class="row wrap">
       <button id="downloadBtn" class="btn secondary" type="button">Download Result</button>
       <button id="printBtn" class="btn secondary" type="button">Print Report</button>
-      <button id="retryBtn" class="btn primary" type="button">Create New Quiz</button>
+      <button id="retryBtn" class="btn primary" type="button">&#8592; Back to Home / New Quiz</button>
     </div>
   </section>
 
