@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 
@@ -39,6 +40,15 @@ GROUP_MEMBER_USERS = (
 )
 
 
+def _hash_password(password):
+    # scrypt with N=16384 (half Werkzeug's default cost): verifying
+    # 200 students logging in at the same moment is the one CPU-bound
+    # burst on free hosting, and the default made logins queue ~10s.
+    # Still a salted, memory-hard hash; existing hashes keep
+    # verifying at their original cost.
+    return generate_password_hash(password, method="scrypt:16384:8:1")
+
+
 class DuplicateAttemptError(Exception):
     """Raised when a student tries to submit a quiz a second time."""
 
@@ -48,9 +58,23 @@ class DuplicateAttemptError(Exception):
 
 
 def _connect():
-    conn = sqlite3.connect(DB_PATH)
+    # timeout/busy_timeout: with 100-200 students submitting at once,
+    # writers queue briefly instead of failing "database is locked".
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA cache_size = -8000")
+    conn.execute("PRAGMA temp_store = MEMORY")
     return conn
+
+
+# Parsed-quiz cache: a published quiz never changes, so start/submit
+# for 200 students should not re-read + re-parse its questions JSON
+# from SQLite every time. Small and bounded; cleared on delete.
+_quiz_cache = {}
+_quiz_cache_lock = threading.Lock()
+_QUIZ_CACHE_MAX = 20
 
 
 def _add_column_if_missing(conn, table, column, definition):
@@ -61,6 +85,10 @@ def _add_column_if_missing(conn, table, column, definition):
 
 def init_db():
     with _connect() as conn:
+        # WAL: readers never block the one writer (and vice versa),
+        # which is what keeps the site responsive when a whole class
+        # logs in / submits together. Persistent for the DB file.
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,45 +180,69 @@ def init_db():
         )
         conn.execute("UPDATE users SET status = 'approved'"
                      " WHERE status IS NULL OR status = ''")
+        # Indexes for the hot paths (login, quiz list, one-attempt
+        # check, history, warnings, notification counts). COLLATE
+        # NOCASE matches the case-insensitive PRN/email lookups.
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_users_username_nocase"
+            " ON users(username COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_users_email_nocase"
+            " ON users(email COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_users_role_status"
+            " ON users(role, status, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_quizzes_list"
+            " ON quizzes(deleted_at, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_quizzes_access_code"
+            " ON quizzes(access_code)",
+            "CREATE INDEX IF NOT EXISTS idx_attempts_quiz_student"
+            " ON attempts(quiz_id, student COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_attempts_student"
+            " ON attempts(student COLLATE NOCASE, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_warnings_student"
+            " ON warning_events(student COLLATE NOCASE, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_warnings_quiz_student"
+            " ON warning_events(quiz_id, student COLLATE NOCASE, attempt_id)",
+        ):
+            conn.execute(stmt)
         # Backfill an access code for quizzes published before this feature.
         for row in conn.execute(
                 "SELECT id FROM quizzes WHERE access_code IS NULL OR access_code = ''"):
             conn.execute("UPDATE quizzes SET access_code = ? WHERE id = ?",
                          (_new_access_code(conn), row["id"]))
-        # INSERT OR IGNORE keeps seeding idempotent: restarting the
-        # server never duplicates accounts or resets their passwords.
+        # Seed accounts only when missing. Password hashing is
+        # deliberately expensive; re-hashing 6 seed passwords on every
+        # restart made free-hosting cold starts (after spin-down)
+        # slow, and resetting them would undo any password change.
+        # Existing rows keep their password; role/status are repaired.
+        def _seed(username, password, role, display_name,
+                  branch=None, class_name=None, keep_display=False):
+            row = conn.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (username,)).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE users SET role = ?, status = 'approved'"
+                    + ("" if keep_display else ", display_name = ?")
+                    + " WHERE id = ?",
+                    (role, row["id"]) if keep_display
+                    else (role, display_name, row["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO users (username, password_hash, role,"
+                    " display_name, status, branch, class_name)"
+                    " VALUES (?, ?, ?, ?, 'approved', ?, ?)",
+                    (username, _hash_password(password), role,
+                     display_name, branch, class_name))
         for username, password, role, display_name in DEMO_USERS:
-            conn.execute(
-                "INSERT OR IGNORE INTO users (username, password_hash, role, display_name, status)"
-                " VALUES (?, ?, ?, ?, 'approved')",
-                (username, generate_password_hash(password), role, display_name),
-            )
-        # The primary Admin and group members are upserted so their
-        # user IDs and passwords are always in place, even on a
-        # database seeded by an earlier version.
+            _seed(username, password, role, display_name)
         for username, password, role, display_name in PRIMARY_ADMIN_USERS:
-            conn.execute(
-                "INSERT INTO users (username, password_hash, role, display_name, status)"
-                " VALUES (?, ?, ?, ?, 'approved')"
-                " ON CONFLICT(username) DO UPDATE SET"
-                " password_hash = excluded.password_hash,"
-                " role = excluded.role,"
-                " display_name = excluded.display_name,"
-                " status = 'approved'",
-                (username, generate_password_hash(password), role, display_name),
-            )
+            _seed(username, password, role, display_name)
         for username, password, role, display_name in GROUP_MEMBER_USERS:
-            conn.execute(
-                "INSERT INTO users (username, password_hash, role, display_name,"
-                " status, branch, class_name)"
-                " VALUES (?, ?, ?, ?, 'approved', ?, ?)"
-                " ON CONFLICT(username) DO UPDATE SET"
-                " password_hash = excluded.password_hash,"
-                " role = excluded.role,"
-                " status = 'approved'",
-                (username, generate_password_hash(password), role, display_name,
-                 GROUP_MEMBER_BRANCH, GROUP_MEMBER_CLASS),
-            )
+            # keep_display: Admin edits to a member's name/branch/class
+            # survive restarts (branch/class only set on first seed).
+            _seed(username, password, role, display_name,
+                  GROUP_MEMBER_BRANCH, GROUP_MEMBER_CLASS,
+                  keep_display=True)
 
 
 def _public_user(row):
@@ -241,7 +293,7 @@ def verify_user(username, password):
 def get_user(username):
     with _connect() as conn:
         row = conn.execute(
-            "SELECT username, password_hash, role, display_name, email,"
+            "SELECT username, role, display_name, email,"
             " status, created_at, notification_status, notification_message,"
             " branch, class_name, contact_number"
             " FROM users WHERE username = ? COLLATE NOCASE"
@@ -306,7 +358,7 @@ def create_student(username, password, display_name, email=None,
                 " contact_number = ?,"
                 " deleted_at = NULL, notification_status = NULL,"
                 " notification_message = NULL WHERE id = ?",
-                (username, generate_password_hash(password), display_name,
+                (username, _hash_password(password), display_name,
                  email, status, now, branch, class_name, contact_number,
                  existing["id"]))
         else:
@@ -314,13 +366,13 @@ def create_student(username, password, display_name, email=None,
                 "INSERT INTO users (username, password_hash, role, display_name,"
                 " email, status, created_at, branch, class_name, contact_number)"
                 " VALUES (?, ?, 'student', ?, ?, ?, ?, ?, ?, ?)",
-                (username, generate_password_hash(password), display_name,
+                (username, _hash_password(password), display_name,
                  email, status, now, branch, class_name, contact_number),
             )
     return get_user(username)
 
 def list_students(status=None):
-    query = ("SELECT username, password_hash, role, display_name, email,"
+    query = ("SELECT username, role, display_name, email,"
              " status, created_at, notification_status, notification_message,"
             " branch, class_name, contact_number"
              " FROM users WHERE role = 'student' AND deleted_at IS NULL")
@@ -535,15 +587,30 @@ def save_quiz(difficulty, questions, title=None, created_by=None,
     return quiz_id
 
 
+# Columns a quiz summary needs. The questions JSON itself is NOT
+# selected for lists/meta: json_array_length counts in SQLite, so a
+# 50-quiz list stays a few KB instead of shipping every question.
+_QUIZ_META_COLUMNS = (
+    "id, title, difficulty, timer_per_question, proctored,"
+    " allow_previous, per_question_timer, branch, class_name,"
+    " starts_at, ends_at, created_by, created_at, access_code,"
+    " json_array_length(questions) AS question_count")
+
+
 def _quiz_summary(row, include_access_code=False):
+    # question_count comes from SQL when available; fall back to
+    # parsing once (never twice) for rows selected with questions.
+    keys = row.keys()
+    count = row["question_count"] if "question_count" in keys else None
+    if count is None:
+        count = len(json.loads(row["questions"]))
     summary = {
         "quiz_id": row["id"],
         "title": row["title"] or f"Quiz ({(row['difficulty'] or 'medium').title()})",
         "difficulty": row["difficulty"],
-        "question_count": len(json.loads(row["questions"])),
+        "question_count": count,
         "timer_per_question": row["timer_per_question"] or 0,
-        "total_time_seconds": (row["timer_per_question"] or 0)
-        * len(json.loads(row["questions"])),
+        "total_time_seconds": (row["timer_per_question"] or 0) * count,
         "proctored": bool(row["proctored"]),
         "allow_previous": bool(row["allow_previous"]),
         "per_question_timer": bool(row["per_question_timer"])
@@ -603,7 +670,8 @@ def get_student_attempt(quiz_id, student):
         return None
     with _connect() as conn:
         row = conn.execute(
-            "SELECT * FROM attempts WHERE quiz_id = ?"
+            "SELECT id, quiz_id, score, correct, total, created_at"
+            " FROM attempts WHERE quiz_id = ?"
             " AND student = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1",
             (quiz_id, student)).fetchone()
     return _attempt_summary(row)
@@ -613,7 +681,8 @@ def list_quizzes(limit=50, include_access_code=False, branch=None,
                  class_name=None, filter_for_student=False, student=None):
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM quizzes WHERE deleted_at IS NULL"
+            f"SELECT {_QUIZ_META_COLUMNS} FROM quizzes"
+            " WHERE deleted_at IS NULL"
             " ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
         # For a student, mark quizzes they have already submitted so
@@ -622,7 +691,8 @@ def list_quizzes(limit=50, include_access_code=False, branch=None,
         if student and rows:
             marks = ",".join("?" for _ in rows)
             for row in conn.execute(
-                    "SELECT * FROM attempts WHERE student = ? COLLATE NOCASE"
+                    "SELECT id, quiz_id, score, correct, total, created_at"
+                    " FROM attempts WHERE student = ? COLLATE NOCASE"
                     f" AND quiz_id IN ({marks}) ORDER BY id ASC",
                     (student, *[r["id"] for r in rows])):
                 submitted.setdefault(row["quiz_id"],
@@ -641,15 +711,42 @@ def list_quizzes(limit=50, include_access_code=False, branch=None,
 
 
 def get_quiz(quiz_id):
+    with _quiz_cache_lock:
+        cached = _quiz_cache.get(quiz_id)
+    if cached is not None:
+        return dict(cached)
     with _connect() as conn:
         row = conn.execute(
-            "SELECT * FROM quizzes WHERE id = ? AND deleted_at IS NULL",
+            f"SELECT {_QUIZ_META_COLUMNS}, questions FROM quizzes"
+            " WHERE id = ? AND deleted_at IS NULL",
             (quiz_id,)).fetchone()
     if not row:
         return None
     quiz = _quiz_summary(row, include_access_code=True)
     quiz["id"] = row["id"]
     quiz["questions"] = json.loads(row["questions"])
+    with _quiz_cache_lock:
+        if len(_quiz_cache) >= _QUIZ_CACHE_MAX:
+            _quiz_cache.clear()
+        _quiz_cache[quiz_id] = quiz
+    return dict(quiz)
+
+
+def get_quiz_meta(quiz_id):
+    """Quiz summary + access code, WITHOUT loading the questions.
+
+    For verify-code / warning reports, which run for every student
+    but never need the question payload.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            f"SELECT {_QUIZ_META_COLUMNS} FROM quizzes"
+            " WHERE id = ? AND deleted_at IS NULL",
+            (quiz_id,)).fetchone()
+    if not row:
+        return None
+    quiz = _quiz_summary(row, include_access_code=True)
+    quiz["id"] = row["id"]
     return quiz
 
 
@@ -663,7 +760,8 @@ def delete_quiz(quiz_id):
     """
     with _connect() as conn:
         row = conn.execute(
-            "SELECT * FROM quizzes WHERE id = ? AND deleted_at IS NULL",
+            f"SELECT {_QUIZ_META_COLUMNS} FROM quizzes"
+            " WHERE id = ? AND deleted_at IS NULL",
             (quiz_id,)).fetchone()
         if not row:
             return None
@@ -673,6 +771,8 @@ def delete_quiz(quiz_id):
         conn.execute(
             "UPDATE quizzes SET deleted_at = ? WHERE id = ?",
             (datetime.now(timezone.utc).isoformat(), quiz_id))
+    with _quiz_cache_lock:
+        _quiz_cache.pop(quiz_id, None)
     summary = _quiz_summary(row, include_access_code=True)
     summary["attempts_kept"] = attempts
     return summary
@@ -693,7 +793,8 @@ def save_attempt(quiz_id, result, time_taken_seconds, student=None,
         conn.execute("BEGIN IMMEDIATE")
         if student:
             existing = conn.execute(
-                "SELECT * FROM attempts WHERE quiz_id = ?"
+                "SELECT id, quiz_id, score, correct, total, created_at"
+                " FROM attempts WHERE quiz_id = ?"
                 " AND student = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1",
                 (quiz_id, student)).fetchone()
             if existing:
@@ -743,7 +844,7 @@ def save_warning_event(quiz_id, student, warning_type, reason, photo=None):
     return cur.lastrowid
 
 
-def list_warning_events(limit=100, student=None):
+def list_warning_events(limit=50, student=None):
     """Warning events with photo proof (Admin review)."""
     query = ("SELECT warning_events.id, warning_events.quiz_id,"
              " warning_events.student, warning_events.warning_type,"
@@ -770,6 +871,34 @@ def list_warning_events(limit=100, student=None):
         e["has_photo"] = bool(e["photo"])
         events.append(e)
     return events
+
+
+def delete_warning_event(warning_id):
+    """Delete one warning photo-proof event. Returns True if deleted.
+
+    Only the proof record (photo, type, time) is removed; the
+    attempt's warning count and marks stay as submitted.
+    """
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM warning_events WHERE id = ?", (warning_id,))
+    return cur.rowcount > 0
+
+
+def delete_all_warning_events(student=None):
+    """Delete all warning photo proof, or only one student's.
+
+    Returns how many proof records were deleted. Attempts, marks and
+    warning counts are not changed.
+    """
+    with _connect() as conn:
+        if student:
+            cur = conn.execute(
+                "DELETE FROM warning_events"
+                " WHERE student = ? COLLATE NOCASE", (student,))
+        else:
+            cur = conn.execute("DELETE FROM warning_events")
+    return cur.rowcount
 
 
 def notification_counts(since_warning_id=0):

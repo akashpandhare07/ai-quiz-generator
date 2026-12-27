@@ -57,6 +57,9 @@ API:
                             proof, captured only when a warning occurs
                             (student, quiz must be unlocked)
   GET  /api/admin/warnings  warning photo proof list (admin)
+  DELETE /api/admin/warnings/<id>  delete one warning proof (admin)
+  DELETE /api/admin/warnings       delete all warning proof (admin;
+                             ?student=<PRN> deletes only that student's)
   GET  /api/admin/notifications?since_warning_id=N
                             notification counts for the Admin bell:
                             pending account requests + warnings newer
@@ -67,6 +70,7 @@ API:
 Students may log in with their PRN/user ID or their email address;
 the password is the same either way.
 """
+import gzip
 import os
 import re
 import smtplib
@@ -90,7 +94,13 @@ app.secret_key = os.environ.get("SECRET_KEY", "ai-quiz-generator-demo-secret")
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    # Reject absurd request bodies instead of tying up a worker
+    # thread (largest legit body: notes text or a warning snapshot).
+    MAX_CONTENT_LENGTH=4 * 1024 * 1024,
 )
+# Compact JSON: smaller payloads for 100-200 students on one instance.
+app.json.compact = True
+app.json.sort_keys = False
 database.init_db()
 
 # Fail loudly in the terminal if frontend assets are missing (for example
@@ -114,7 +124,10 @@ def current_user():
             or fresh.get("role") != user.get("role")):
         session.clear()
         return None
-    session["user"] = fresh
+    # Only touch the session when something actually changed, so
+    # Flask does not re-issue the session cookie on every request.
+    if session.get("user") != fresh:
+        session["user"] = fresh
     return fresh
 
 
@@ -136,12 +149,43 @@ def login_required(*roles):
 
 @app.after_request
 def add_cors(response):
-    # Never let browsers/proxies serve a stale page or script after a deploy.
-    if request.path == "/" or request.path.startswith(("/js/", "/css/")):
+    # Caching: the HTML shell is always revalidated (so a deploy is
+    # picked up immediately), but versioned JS/CSS (?v=N in
+    # index.html) are immutable for a year - 200 students then
+    # download app.js/style.css once, not on every visit, and the
+    # free instance does not re-serve them all day. Bump ?v= when
+    # a JS/CSS file changes.
+    if request.path == "/":
         response.headers["Cache-Control"] = "no-cache"
+    elif request.path.startswith(("/js/", "/css/")):
+        if "v" in request.args:
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable")
+        else:
+            response.headers["Cache-Control"] = "public, max-age=3600"
+    elif request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    # Gzip text/JSON responses (app.js ~76 KB -> ~16 KB, quiz lists
+    # and history shrink similarly). No extra dependency needed.
+    if (response.status_code == 200
+            and "gzip" in request.headers.get("Accept-Encoding", "")
+            and response.mimetype in ("application/json", "text/html",
+                                      "text/css", "text/javascript",
+                                      "application/javascript")
+            and "Content-Encoding" not in response.headers):
+        # send_from_directory streams files (direct passthrough);
+        # materialise the (small) body so it can be compressed.
+        response.direct_passthrough = False
+        body = response.get_data()
+        if len(body) >= 1024:
+            response.set_data(gzip.compress(body, compresslevel=6))
+            response.headers["Content-Encoding"] = "gzip"
+            response.headers["Content-Length"] = str(
+                len(response.get_data()))
+            response.headers.add("Vary", "Accept-Encoding")
     return response
 
 
@@ -646,7 +690,7 @@ def verify_quiz_code(quiz_id):
     The student then reads the proctoring instructions and must agree
     before /start returns the questions.
     """
-    quiz = database.get_quiz(quiz_id)
+    quiz = database.get_quiz_meta(quiz_id)
     if not quiz:
         return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
     cohort = _cohort_error(quiz)
@@ -760,7 +804,7 @@ def submit():
 # Snapshot proof is a small JPEG/PNG data URL captured in the browser
 # only at the moment a warning is detected. Cap its size server-side.
 _PHOTO_RE = re.compile(r"^data:image/(jpeg|png);base64,[A-Za-z0-9+/=]+$")
-_MAX_PHOTO_CHARS = 600_000
+_MAX_PHOTO_CHARS = 250_000
 
 
 @app.post("/api/warnings")
@@ -768,7 +812,7 @@ _MAX_PHOTO_CHARS = 600_000
 def report_warning():
     """Store an invalid-activity warning with camera photo proof."""
     data = request.get_json(silent=True) or {}
-    quiz = database.get_quiz(data.get("quiz_id", ""))
+    quiz = database.get_quiz_meta(data.get("quiz_id", ""))
     if not quiz:
         return jsonify({"error": "Quiz not found."}), 404
     cohort = _cohort_error(quiz)
@@ -798,7 +842,41 @@ def report_warning():
 @app.get("/api/admin/warnings")
 @login_required("admin")
 def admin_warnings():
-    return jsonify({"warnings": database.list_warning_events(limit=100)})
+    return jsonify({"warnings": database.list_warning_events(limit=50)})
+
+
+@app.delete("/api/admin/warnings/<int:warning_id>")
+@login_required("admin")
+def admin_delete_warning(warning_id):
+    """Delete one warning photo-proof record (Admin only).
+
+    The student's attempt, marks and warning count stay unchanged;
+    only the proof photo/record is removed.
+    """
+    if not database.delete_warning_event(warning_id):
+        return jsonify({"error": "Warning proof not found. It may "
+                        "already be deleted."}), 404
+    return jsonify({
+        "status": "deleted", "warning_id": warning_id,
+        "message": "Warning proof deleted. The student's attempt, "
+                   "marks and warning count are unchanged."})
+
+
+@app.delete("/api/admin/warnings")
+@login_required("admin")
+def admin_delete_all_warnings():
+    """Delete all warning photo proof (Admin only).
+
+    With ?student=<PRN>, only that student's proof is deleted.
+    Attempts, marks and warning counts stay unchanged.
+    """
+    student = (request.args.get("student") or "").strip() or None
+    deleted = database.delete_all_warning_events(student=student)
+    scope = f" for student {student}" if student else ""
+    return jsonify({
+        "status": "deleted", "deleted": deleted, "student": student,
+        "message": f"Deleted {deleted} warning proof record(s){scope}. "
+                   "Attempts, marks and warning counts are unchanged."})
 
 
 @app.get("/api/admin/students/<username>")
@@ -811,9 +889,9 @@ def admin_student_detail(username):
     return jsonify({
         "student": student,
         "attempts": database.recent_attempts(
-            limit=100, student=student["username"]),
+            limit=50, student=student["username"]),
         "warnings": database.list_warning_events(
-            limit=100, student=student["username"]),
+            limit=50, student=student["username"]),
     })
 
 
@@ -822,7 +900,7 @@ def admin_student_detail(username):
 def history():
     user = current_user()
     if user["role"] == "admin":
-        return jsonify({"attempts": database.recent_attempts(limit=100)})
+        return jsonify({"attempts": database.recent_attempts(limit=50)})
     return jsonify({"attempts": database.recent_attempts(
         limit=50, student=user["username"])})
 
