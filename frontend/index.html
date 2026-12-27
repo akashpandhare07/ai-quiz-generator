@@ -294,7 +294,10 @@
     <div id="studentList"></div>
     <form id="editStudentForm" class="hidden" autocomplete="off">
       <h3>Edit Student Information</h3>
-      <p class="muted">User ID (PRN): <b id="editStudentUsername"></b></p>
+      <p class="muted">Username (User ID / PRN): <b id="editStudentUsername"></b><br>
+      Current Password: <b>&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</b>
+      <span class="muted">(hidden for security - passwords are stored encrypted
+      and cannot be shown; set a new password below if needed)</span></p>
       <label class="field-label" for="editStudentName">Student Full Name</label>
       <input id="editStudentName" class="text-input" type="text" required>
       <label class="field-label" for="editStudentEmail">Email</label>
@@ -324,6 +327,11 @@
         <option value="Other">Other (type manually)</option>
       </select>
       <input id="editStudentClassOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your class name">
+      <label class="field-label" for="editStudentNewPassword">New Password (optional)</label>
+      <input id="editStudentNewPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Leave blank to keep the current password">
+      <label class="field-label" for="editStudentConfirmPassword">Confirm New Password</label>
+      <input id="editStudentConfirmPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Type the new password again">
+      <small class="muted">Minimum 8 characters. Changing the password signs the student out everywhere; give the student the new password.</small>
       <p id="editStudentError" class="error hidden"></p>
       <button class="btn primary big" type="submit">Save Student Information</button>
       <button id="cancelEditStudentBtn" class="btn secondary big" type="button">Cancel</button>
@@ -439,7 +447,9 @@
     <h2>Admin Settings</h2>
     <p class="muted">Change your Admin username, email and password.
     Your <b>current password is required</b> to save any change.
-    From your next login, use the new username/email and password.</p>
+    Changing your <b>password also requires an OTP</b> sent to your
+    registered email. From your next login, use the new
+    username/email and password.</p>
     <p class="muted">Current username: <b id="adminSettingsCurrent"></b></p>
     <form id="adminSettingsForm" autocomplete="off">
       <label class="field-label" for="adminSettingsUsername">New Username</label>
@@ -453,9 +463,40 @@
       <input id="adminSettingsNewPassword" class="text-input" type="password" autocomplete="new-password" placeholder="New password (at least 8 characters)">
       <label class="field-label" for="adminSettingsConfirmPassword">Confirm New Password</label>
       <input id="adminSettingsConfirmPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Type the new password again">
+      <label class="field-label" for="adminSettingsOtp">Email OTP <span class="muted">(only needed when changing the password)</span></label>
+      <input id="adminSettingsOtp" class="text-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit OTP from your registered email">
+      <div class="row wrap">
+        <button id="adminSettingsSendOtpBtn" class="btn secondary" type="button">Send OTP to Registered Email</button>
+      </div>
+      <small class="muted">Fill Current Password + New Password first, click Send OTP, then enter the code and Save. The OTP goes to the email already registered on your account and is valid for 10 minutes.</small>
       <p id="adminSettingsError" class="error hidden"></p>
       <p id="adminSettingsMsg" class="success hidden"></p>
       <button class="btn primary big" type="submit">Save Admin Settings</button>
+    </form>
+  </section>
+
+  <section id="studentSettingsSection" class="card hidden">
+    <h2>Student Settings</h2>
+    <p class="muted">Change your password. Your <b>current password</b>
+    and an <b>OTP sent to your registered email</b> are both required.</p>
+    <p class="muted">Username (User ID / PRN): <b id="studentSettingsUsername"></b><br>
+    Registered email: <b id="studentSettingsEmail"></b></p>
+    <form id="studentSettingsForm" autocomplete="off">
+      <label class="field-label" for="studentSettingsCurrentPassword">Current Password</label>
+      <input id="studentSettingsCurrentPassword" class="text-input" type="password" autocomplete="current-password" placeholder="Enter your current password" required>
+      <label class="field-label" for="studentSettingsNewPassword">New Password</label>
+      <input id="studentSettingsNewPassword" class="text-input" type="password" autocomplete="new-password" placeholder="New password (at least 8 characters)" required>
+      <label class="field-label" for="studentSettingsConfirmPassword">Confirm New Password</label>
+      <input id="studentSettingsConfirmPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Type the new password again" required>
+      <label class="field-label" for="studentSettingsOtp">Email OTP</label>
+      <input id="studentSettingsOtp" class="text-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit OTP from your registered email">
+      <div class="row wrap">
+        <button id="studentSettingsSendOtpBtn" class="btn secondary" type="button">Send OTP to Registered Email</button>
+      </div>
+      <small class="muted">Fill Current Password + New Password first, click Send OTP, then enter the code and save. The OTP is valid for 10 minutes. If no email is registered, ask your Admin to add it.</small>
+      <p id="studentSettingsError" class="error hidden"></p>
+      <p id="studentSettingsMsg" class="success hidden"></p>
+      <button class="btn primary big" type="submit">Change Password</button>
     </form>
   </section>
 
@@ -471,6 +512,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=4"></script>
-<script src="/js/app.js?v=31"></script>
+<script src="/js/app.js?v=34"></script>
 </body>
 </html>
