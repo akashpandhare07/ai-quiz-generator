@@ -1,7 +1,8 @@
 // Browser-side proctoring detection logic (pure, testable).
 // Detection itself runs locally in the browser (FaceDetector API and/or
-// COCO-SSD object detection). No video is recorded or uploaded; only the
-// counts below are used to decide whether to warn the student.
+// COCO-SSD object detection). No video is recorded; only the counts
+// below decide whether to warn. On a warning, app.js captures one
+// camera snapshot and sends it to the Admin as photo proof.
 (function (global) {
   "use strict";
 

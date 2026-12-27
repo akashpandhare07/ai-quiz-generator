@@ -15,7 +15,9 @@ const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 // ---- Proctored mode -------------------------------------------------------
-// Live camera/microphone preview only: nothing is recorded or uploaded.
+// Live camera/microphone preview in the browser. There is no continuous
+// recording: ONE camera snapshot is captured and sent to the Admin as
+// photo proof only at the moment invalid activity gives a warning.
 const MAX_WARNINGS = 3;
 const proctor = {
   enabled: false, active: false, warnings: 0, away: false,
@@ -43,9 +45,36 @@ function showProctorNotice(msg) {
   $("proctorWarning").textContent = msg;
   $("proctorWarning").classList.remove("hidden");
 }
-function addWarning(reason) {
+const pendingWarningUploads = [];
+function captureSnapshot() {
+  // One still frame from the live camera preview (mirrored to match what
+  // the student sees), small JPEG so the upload stays light.
+  try {
+    const video = $("cameraPreview");
+    if (!video.srcObject || video.readyState < 2 || !video.videoWidth) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = 320;
+    canvas.height = Math.max(1, Math.round(320 * video.videoHeight / video.videoWidth));
+    const ctx = canvas.getContext("2d");
+    ctx.translate(canvas.width, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.6);
+  } catch { return null; }
+}
+function reportWarningProof(reason, type) {
+  if (!quiz || !quiz.quiz_id) return;
+  const upload = fetch(API + "/api/warnings", {
+    method: "POST", credentials: "include", keepalive: true,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ quiz_id: quiz.quiz_id,
+      warning_type: type || "warning", reason, photo: captureSnapshot() }),
+  }).catch(() => { /* proof upload must never break the quiz */ });
+  pendingWarningUploads.push(upload);
+}
+function addWarning(reason, type) {
   if (!proctor.active) return;
   proctor.warnings++;
+  reportWarningProof(reason, type);
   updateProctorUI();
   if (proctor.warnings >= MAX_WARNINGS) {
     proctor.autoSubmitted = true;
@@ -75,7 +104,7 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", () => {
   if (!proctor.active) return;
   if (document.hidden) {
-    if (!proctor.away) { proctor.away = true; addWarning("Tab switch detected"); }
+    if (!proctor.away) { proctor.away = true; addWarning("Tab switch detected", "tab-switch"); }
   } else {
     proctor.away = false;
   }
@@ -83,12 +112,12 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("blur", () => {
   if (!proctor.active || proctor.away) return;
   proctor.away = true;
-  addWarning("Quiz window lost focus");
+  addWarning("Quiz window lost focus", "window-blur");
 });
 window.addEventListener("focus", () => { proctor.away = false; });
 document.addEventListener("fullscreenchange", () => {
   if (!proctor.active) return;
-  if (!document.fullscreenElement) addWarning("Fullscreen was exited");
+  if (!document.fullscreenElement) addWarning("Fullscreen was exited", "fullscreen-exit");
 });
 
 async function startCameraMic() {
@@ -96,7 +125,7 @@ async function startCameraMic() {
     $("cameraStatus").textContent = "Camera: not available in this browser";
     $("micStatus").textContent = "Microphone: not available in this browser";
     $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
-    addWarning("Camera and microphone are not available");
+    addWarning("Camera and microphone are not available", "camera-unavailable");
     return;
   }
   try {
@@ -105,7 +134,7 @@ async function startCameraMic() {
     $("cameraStatus").textContent = "Camera: access denied / off";
     $("micStatus").textContent = "Microphone: access denied / off";
     $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
-    addWarning("Camera/microphone access was denied or the devices are off");
+    addWarning("Camera/microphone access was denied or the devices are off", "camera-denied");
     return;
   }
   if (!proctor.active) { stopCameraMic(); return; }
@@ -115,16 +144,16 @@ async function startCameraMic() {
   const aTrack = proctor.stream.getAudioTracks()[0];
   $("cameraStatus").textContent = vTrack ? "Camera: On" : "Camera: not found";
   $("micStatus").textContent = aTrack ? "Microphone: On" : "Microphone: not found";
-  if (!vTrack) addWarning("Camera was not found");
-  if (!aTrack) addWarning("Microphone was not found");
+  if (!vTrack) addWarning("Camera was not found", "camera-off");
+  if (!aTrack) addWarning("Microphone was not found", "microphone-off");
   if (vTrack) {
-    vTrack.onended = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off"); };
-    vTrack.onmute = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off"); };
+    vTrack.onended = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off", "camera-off"); };
+    vTrack.onmute = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off", "camera-off"); };
     vTrack.onunmute = () => { $("cameraStatus").textContent = "Camera: On"; };
   }
   if (aTrack) {
-    aTrack.onended = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off"); };
-    aTrack.onmute = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off"); };
+    aTrack.onended = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off", "microphone-off"); };
+    aTrack.onmute = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off", "microphone-off"); };
     aTrack.onunmute = () => { $("micStatus").textContent = "Microphone: On"; };
     startMicLevel(proctor.stream);
   }
@@ -155,7 +184,7 @@ function startMicLevel(stream) {
         const issue = proctor.loudMonitor.observe(rms);
         if (issue) {
           $("audioStatus").textContent = "Audio: loud sound detected (warning given)";
-          addWarning(issue.reason);
+          addWarning(issue.reason, issue.type || "loud-audio");
         } else if (rms > 0.2) {
           $("audioStatus").textContent = "Audio: too loud, please stay silent...";
         } else {
@@ -168,7 +197,8 @@ function startMicLevel(stream) {
 // ---- AI camera detection: second person / mobile phone / no face --------
 // Runs entirely in the browser on the live preview: FaceDetector API
 // (built into Chrome) for faces, COCO-SSD (TensorFlow.js, loaded lazily)
-// for person/mobile-phone objects. Nothing is recorded or uploaded.
+// for person/mobile-phone objects. No continuous recording; a snapshot
+// is sent to the Admin only when a warning is actually given.
 // If neither detector is available (offline / unsupported browser), the
 // quiz continues with camera preview only and the status line says so.
 function loadScript(src, timeoutMs = 10000) {
@@ -243,7 +273,7 @@ async function runDetection() {
           ? ` (${Math.round(phoneScore * 100)}% confidence)` : "")
       : "AI proctoring: face detected, no phone or second person";
     const warn = proctor.tracker && proctor.tracker.observe(issue);
-    if (warn) addWarning(warn.reason);
+    if (warn) addWarning(warn.reason, warn.type);
   } finally {
     proctor.detecting = false;
   }
@@ -331,6 +361,10 @@ function setLoginRole(role) {
     ? "Admins add notes, generate quizzes, and share the quiz access code with students."
     : "Students attempt quizzes published by the Admin, using the access code given by the Admin.";
   $("loginBtn").textContent = isAdmin ? "Login as Admin" : "Login as Student";
+  $("usernameLabel").textContent = isAdmin ? "Username / Email" : "Email or PRN / User ID";
+  $("username").placeholder = isAdmin
+    ? "Enter username or email"
+    : "Enter your email or PRN (same password for both)";
   $("loginError").classList.add("hidden");
 }
 $("loginTabs").onclick = (e) => {
@@ -367,6 +401,8 @@ $("signupForm").onsubmit = async (e) => {
       name: $("signupName").value.trim(),
       username: $("signupUsername").value.trim(),
       email: $("signupEmail").value.trim(),
+      branch: $("signupBranch").value.trim(),
+      class_name: $("signupClass").value.trim(),
       password: $("signupPassword").value,
     })});
     $("signupPassword").value = "";
@@ -383,32 +419,56 @@ $("logoutBtn").onclick = async () => {
   currentUser = null; quiz = null; lastResult = null;
   showLogin();
 };
+// Only ONE panel is visible at a time: showing a panel hides every
+// other panel, so the next/other panels never appear below it.
+const PANEL_IDS = ["loginSection", "inputSection", "studentSection",
+  "codeSection", "instructionsSection", "adminQuizzesSection",
+  "adminStudentsSection", "adminWarningsSection", "studentDetailSection",
+  "quizSection", "resultSection", "historySection"];
+const DASHBOARD_PANELS = {
+  admin: [["inputSection", "Add Notes"], ["adminQuizzesSection", "Published Quizzes"],
+          ["adminStudentsSection", "Student Accounts"],
+          ["historySection", "Student Attempts"],
+          ["adminWarningsSection", "Warning Proof"]],
+  student: [["studentSection", "Available Quizzes"],
+            ["historySection", "My Previous Quizzes"]],
+};
+function showPanel(panelId) {
+  PANEL_IDS.forEach((id) => $(id).classList.toggle("hidden", id !== panelId));
+  $("heroSection").classList.add("hidden");
+  const nav = $("panelNav");
+  const panels = currentUser ? (DASHBOARD_PANELS[currentUser.role] || []) : [];
+  const onDashboard = panels.some(([id]) => id === panelId);
+  nav.classList.toggle("hidden", !onDashboard);
+  if (onDashboard) {
+    nav.innerHTML = panels.map(([id, label]) =>
+      `<button type="button" data-panel="${id}"${id === panelId ? ' class="active"' : ""}>${label}</button>`).join("");
+    nav.querySelectorAll("[data-panel]").forEach((b) => {
+      b.onclick = () => {
+        showPanel(b.dataset.panel);
+        if (b.dataset.panel === "historySection") loadHistory();
+        if (b.dataset.panel === "adminWarningsSection") loadWarningProof();
+        if (b.dataset.panel === "adminStudentsSection") loadAdminStudents();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      };
+    });
+  }
+}
 function showLogin() {
   pendingQuiz = null;
-  $("heroSection").classList.add("hidden");
-  ["inputSection", "studentSection", "codeSection", "instructionsSection",
-   "adminQuizzesSection", "adminStudentsSection", "quizSection",
-   "resultSection", "historySection"].forEach((id) => $(id).classList.add("hidden"));
-  $("loginSection").classList.remove("hidden");
+  showPanel("loginSection");
   $("userBadge").classList.add("hidden");
   $("logoutBtn").classList.add("hidden");
   setStep(0);
 }
 function showDashboard() {
   pendingQuiz = null;
-  $("loginSection").classList.add("hidden");
-  $("heroSection").classList.remove("hidden");
-  $("codeSection").classList.add("hidden");
-  $("instructionsSection").classList.add("hidden");
-  $("quizSection").classList.add("hidden");
-  $("resultSection").classList.add("hidden");
   const isAdmin = currentUser.role === "admin";
-  $("inputSection").classList.toggle("hidden", !isAdmin);
-  $("adminQuizzesSection").classList.toggle("hidden", !isAdmin);
-  $("adminStudentsSection").classList.toggle("hidden", !isAdmin);
-  $("studentSection").classList.toggle("hidden", isAdmin);
+  showPanel(isAdmin ? "inputSection" : "studentSection");
   $("userBadge").innerHTML =
-    `${esc(currentUser.display_name || currentUser.username)} <span class="role-pill">${esc(currentUser.role)}</span>`;
+    `${esc(currentUser.display_name || currentUser.username)} <span class="role-pill">${esc(currentUser.role)}</span>` +
+    (currentUser.role === "student" && currentUser.branch
+      ? ` <span class="role-pill">${esc(currentUser.branch)} / ${esc(currentUser.class_name || "-")}</span>` : "");
   $("userBadge").classList.remove("hidden");
   $("logoutBtn").classList.remove("hidden");
   setStep(1);
@@ -424,6 +484,11 @@ function formatDuration(totalSeconds) {
     ? `${Math.floor(total / 60)} min${total % 60 ? " " + (total % 60) + " sec" : ""}`
     : `${total} sec`;
 }
+function cohortText(q) {
+  const branch = q.branch || "All Branches";
+  const cls = q.class_name || "All Classes";
+  return `For: ${branch} / ${cls}`;
+}
 function timerText(q) {
   const per = Number(q.timer_per_question || 0);
   if (!per) return "No timer";
@@ -438,7 +503,7 @@ async function loadQuizLists() {
     const meta = (q) =>
       `${esc(q.difficulty)} &middot; ${q.question_count} questions &middot; ` +
       `${timerText(q)} &middot; ` +
-      `Proctored: ${q.proctored ? "On" : "Off"}<br>Published ${new Date(q.created_at).toLocaleString()}`;
+      `Proctored: ${q.proctored ? "On" : "Off"} &middot; ${esc(cohortText(q))}<br>Published ${new Date(q.created_at).toLocaleString()}`;
     if (currentUser.role === "admin") {
       // Only the Admin sees each quiz's access code, to share with students.
       $("adminQuizList").innerHTML = quizzes.length ? quizzes.map((q) =>
@@ -470,7 +535,7 @@ async function loadAdminStudents() {
     $("pendingRequests").innerHTML = pending_requests.length
       ? pending_requests.map((st) =>
         `<div class="quiz-item"><div><h3>${esc(st.display_name)}</h3>
-         <div class="quiz-meta">User ID: ${esc(st.username)}<br>Email: ${esc(st.email || "-")}` +
+         <div class="quiz-meta">User ID: ${esc(st.username)}<br>Email: ${esc(st.email || "-")}<br>Branch / Class: ${esc(st.branch || "-")} / ${esc(st.class_name || "-")}` +
         `${st.created_at ? "<br>Requested " + new Date(st.created_at).toLocaleString() : ""}</div></div>
          <div class="quiz-actions">
          <button class="btn primary" type="button" data-approve="${esc(st.username)}">Approve</button>
@@ -482,10 +547,13 @@ async function loadAdminStudents() {
     document.querySelectorAll("[data-reject]").forEach((b) =>
       { b.onclick = () => decideSignup(b.dataset.reject, "reject"); });
     $("studentList").innerHTML = students.length
-      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID</th><th>Email</th><th>Status</th></tr>` +
+      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID (PRN)</th><th>Email</th><th>Branch</th><th>Class</th><th>Status</th><th>Info</th></tr>` +
         students.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td>${esc(st.username)}</td>` +
-          `<td>${esc(st.email || "-")}</td><td>${esc(st.status)}</td></tr>`).join("") + "</table></div>"
+          `<td>${esc(st.email || "-")}</td><td>${esc(st.branch || "-")}</td><td>${esc(st.class_name || "-")}</td><td>${esc(st.status)}</td>` +
+          `<td><button class="btn secondary" type="button" data-student-info="${esc(st.username)}">View</button></td></tr>`).join("") + "</table></div>"
       : `<p class="muted">No student accounts yet.</p>`;
+    document.querySelectorAll("[data-student-info]").forEach((b) =>
+      { b.onclick = () => showStudentDetail(b.dataset.studentInfo); });
   } catch (e) { showError(e.message); }
 }
 async function decideSignup(username, action) {
@@ -506,6 +574,8 @@ $("createStudentForm").onsubmit = async (e) => {
       name: $("newStudentName").value.trim(),
       username: $("newStudentUsername").value.trim(),
       email: $("newStudentEmail").value.trim(),
+      branch: $("newStudentBranch").value.trim(),
+      class_name: $("newStudentClass").value.trim(),
       password: $("newStudentPassword").value,
     })});
     $("adminStudentsMsg").textContent = res.message;
@@ -560,9 +630,7 @@ function showCodeEntry(quizId, title) {
   $("codeQuizTitle").textContent = title || "Quiz";
   $("accessCode").value = "";
   $("codeError").classList.add("hidden");
-  $("studentSection").classList.add("hidden");
-  $("historySection").classList.add("hidden");
-  $("codeSection").classList.remove("hidden");
+  showPanel("codeSection");
   setStep(1);
   $("accessCode").focus();
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -581,10 +649,7 @@ function showInstructions(meta, code) {
   $("agreeCheckbox").checked = false;
   $("startQuizBtn").disabled = true;
   $("instructionsError").classList.add("hidden");
-  $("codeSection").classList.add("hidden");
-  $("studentSection").classList.add("hidden");
-  $("historySection").classList.add("hidden");
-  $("instructionsSection").classList.remove("hidden");
+  showPanel("instructionsSection");
   setStep(1);
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -602,12 +667,7 @@ $("startQuizBtn").onclick = async () => {
     questionSecondsLeft = Array(quiz.questions.length)
       .fill(Number(quiz.timer_per_question || 0));
     current = 0; startedAt = Date.now(); submitting = false;
-    $("instructionsSection").classList.add("hidden");
-    $("codeSection").classList.add("hidden");
-    $("studentSection").classList.add("hidden");
-    $("resultSection").classList.add("hidden");
-    $("historySection").classList.add("hidden");
-    $("quizSection").classList.remove("hidden");
+    showPanel("quizSection");
     $("quizTitle").textContent = quiz.title || `Quiz (${quiz.difficulty})`;
     setStep(2); startTimer(); renderQuestion(); startProctor();
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -734,12 +794,14 @@ $("generateBtn").onclick = async () => {
       timer_per_question: Math.max(0, Math.min(600, Number($("timer").value) || 0)),
       total_time_seconds: Math.round((Number($("totalTime").value) || 0) * 60),
       proctored: $("proctored").value === "1",
+      branch: $("quizBranch").value.trim(),
+      class_name: $("quizClass").value.trim(),
     })});
     showError("");
     $("publishedMsg").innerHTML =
       `Quiz published successfully: <b>${esc(published.title)}</b> ` +
       `(${published.question_count} questions, ${esc(published.difficulty)}, ` +
-      `${timerText(published)}).<br>` +
+      `${timerText(published)}, ${esc(cohortText(published))}).<br>` +
       `Quiz Access Code (only you can see this):<br>` +
       `<span class="access-code">${esc(published.access_code)}</span> ` +
       `<button class="btn secondary" type="button" data-copy-code="${esc(published.access_code)}">Copy Code</button><br>` +
@@ -846,6 +908,14 @@ async function submitQuiz() {
   submitting = true;
   clearInterval(timerId);
   const warnings = proctor.warnings, autoSubmitted = proctor.autoSubmitted, wasProctored = proctor.enabled;
+  // Let warning photo-proof uploads finish (briefly) before submitting,
+  // so the Admin sees the proof linked to this attempt.
+  if (pendingWarningUploads.length) {
+    await Promise.race([
+      Promise.allSettled(pendingWarningUploads.splice(0)),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]);
+  }
   stopProctor();
   try {
     lastResult = await api("/api/submit", { method: "POST", body: JSON.stringify({
@@ -853,8 +923,7 @@ async function submitQuiz() {
       time_taken_seconds: Math.round((Date.now() - startedAt) / 1000),
       warnings, auto_submitted: autoSubmitted,
     })});
-    $("quizSection").classList.add("hidden");
-    $("resultSection").classList.remove("hidden");
+    showPanel("resultSection");
     setStep(3);
     window.scrollTo({ top: 0, behavior: "smooth" });
     $("scorePercent").textContent = `${lastResult.percentage}%`;
@@ -892,30 +961,82 @@ $("downloadBtn").onclick = () => {
   a.download = "quiz-result.txt"; a.click();
 };
 
+function attemptsTable(attempts, isAdmin) {
+  if (!attempts.length) return `<p class="muted">No quiz attempts yet.</p>`;
+  return `<div class="table-wrap"><table><tr>${isAdmin ? "<th>Student</th>" : ""}<th>Quiz</th>` +
+    `<th>Date Submitted</th><th>Marks</th><th>Score</th><th>Warnings</th><th>Time Taken</th></tr>` +
+    attempts.map((a) =>
+      `<tr>${isAdmin ? `<td>${esc(a.student_name || a.student || "-")}` +
+        `${a.student_name && a.student ? `<br><small class="muted">${esc(a.student)}</small>` : ""}</td>` : ""}` +
+      `<td>${esc(a.quiz_title || "Quiz")}</td>` +
+      `<td>${new Date(a.submitted_at || a.created_at).toLocaleString()}</td>` +
+      `<td><b>${a.marks ?? a.correct} / ${a.max_marks ?? a.total}</b></td>` +
+      `<td>${a.score}%</td>` +
+      `<td>${a.warnings || 0} / ${MAX_WARNINGS}${a.auto_submitted ? "<br><small>Auto-submitted</small>" : ""}</td>` +
+      `<td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table></div>";
+}
 async function loadHistory() {
   if (!currentUser) return;
   try {
     const { attempts } = await api("/api/history");
     const isAdmin = currentUser.role === "admin";
-    $("historySection").querySelector("h2").textContent =
-      isAdmin ? "Student Attempts" : "My Recent Attempts";
-    $("historySection").classList.remove("hidden");
-    if (!attempts.length) {
-      $("history").innerHTML = `<p class="muted">No quiz attempts yet.</p>`;
-      return;
-    }
-    $("history").innerHTML =
-      `<div class="table-wrap"><table><tr>${isAdmin ? "<th>Student</th>" : ""}<th>Quiz</th>` +
-      `<th>Submitted</th><th>Score</th><th>Correct</th><th>Warnings</th><th>Time Taken</th></tr>` +
-      attempts.map((a) =>
-        `<tr>${isAdmin ? `<td>${esc(a.student_name || a.student || "-")}` +
-          `${a.student_name && a.student ? `<br><small class="muted">${esc(a.student)}</small>` : ""}</td>` : ""}` +
-        `<td>${esc(a.quiz_title || "Quiz")}</td>` +
-        `<td>${new Date(a.submitted_at || a.created_at).toLocaleString()}</td>` +
-        `<td>${a.score}%</td><td>${a.correct}/${a.total}</td>` +
-        `<td>${a.warnings || 0} / ${MAX_WARNINGS}${a.auto_submitted ? "<br><small>Auto-submitted</small>" : ""}</td>` +
-        `<td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table></div>";
+    $("historyTitle").textContent =
+      isAdmin ? "Student Attempts" : "My Previous Quizzes";
+    $("history").innerHTML = attempts.length
+      ? attemptsTable(attempts, isAdmin)
+      : `<p class="muted">${isAdmin ? "No quiz attempts yet."
+          : "You have not attempted any quiz yet. Your previous quizzes and marks will appear here."}</p>`;
   } catch { /* history is optional */ }
 }
+$("refreshHistoryBtn").onclick = loadHistory;
+
+// ---- Admin: warning photo proof + student information --------------------
+function proofGrid(warnings, showStudent) {
+  if (!warnings.length) {
+    return `<p class="muted">No warning photo proof recorded.</p>`;
+  }
+  return `<div class="proof-grid">` + warnings.map((w) =>
+    `<div class="proof-item">` +
+    (w.photo
+      ? `<img src="${esc(w.photo)}" alt="Camera snapshot captured when the warning was detected">`
+      : `<div class="no-photo">No camera snapshot<br>(camera was off / unavailable)</div>`) +
+    `<div class="proof-meta"><span class="proof-type">${esc(w.reason || w.warning_type)}</span><br>` +
+    (showStudent
+      ? `Student: <b>${esc(w.student_name || w.student || "-")}</b>` +
+        `${w.student_name && w.student ? ` (${esc(w.student)})` : ""}<br>` : "") +
+    `Quiz: ${esc(w.quiz_title || "Quiz")}<br>` +
+    `Warning type: ${esc(w.warning_type)}<br>` +
+    `Time: ${new Date(w.created_at).toLocaleString()}</div></div>`).join("") +
+    `</div>`;
+}
+async function loadWarningProof() {
+  if (!currentUser || currentUser.role !== "admin") return;
+  try {
+    const { warnings } = await api("/api/admin/warnings");
+    $("warningProofList").innerHTML = proofGrid(warnings, true);
+  } catch (e) { $("warningProofList").innerHTML = `<p class="error">${esc(e.message)}</p>`; }
+}
+$("refreshWarningsBtn").onclick = loadWarningProof;
+async function showStudentDetail(username) {
+  try {
+    const data = await api(`/api/admin/students/${encodeURIComponent(username)}`);
+    const st = data.student;
+    $("studentDetailTitle").textContent = st.display_name || st.username;
+    $("studentDetailInfo").innerHTML =
+      `<div class="quiz-meta">User ID (PRN): <b>${esc(st.username)}</b><br>` +
+      `Email: ${esc(st.email || "-")}<br>Branch / Class: <b>${esc(st.branch || "-")} / ${esc(st.class_name || "-")}</b><br>Status: ${esc(st.status)}` +
+      `${st.created_at ? `<br>Account created: ${new Date(st.created_at).toLocaleString()}` : ""}<br>` +
+      `Total quizzes attempted: <b>${data.attempts.length}</b> &middot; ` +
+      `Warnings recorded: <b>${data.warnings.length}</b></div>`;
+    $("studentDetailAttempts").innerHTML = attemptsTable(data.attempts, false);
+    $("studentDetailWarnings").innerHTML = proofGrid(data.warnings, false);
+    showPanel("studentDetailSection");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (e) { alert(e.message); }
+}
+$("backToStudentsBtn").onclick = () => {
+  showPanel("adminStudentsSection");
+  loadAdminStudents();
+};
 checkHealth();
 restoreSession();
