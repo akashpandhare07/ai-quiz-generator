@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AI Quiz Generator from Notes</title>
-<link rel="stylesheet" href="/css/style.css?v=2">
+<link rel="stylesheet" href="/css/style.css?v=3">
 </head>
 <body>
 <header class="topbar">
@@ -223,7 +223,7 @@
       <div><label>Proctored Mode</label>
         <select id="proctored"><option value="1" selected>On</option><option value="0">Off</option></select>
         <small class="muted">On is recommended for exams. Choose checks below.</small></div>
-      <div><label>Proctoring Checks (select only what you want)</label>
+      <div class="proctor-field"><label>Proctoring Checks (select only what you want)</label>
         <div class="checklist-menu proctor-checklist" id="createProctorOptions">
           <label><input type="checkbox" id="createProctorSelectAll" checked> <b>Select All</b></label>
           <label><input type="checkbox" class="create-proctor-option" value="camera" checked> Camera</label>
@@ -314,7 +314,7 @@
           <select id="editQuizPerQuestionTimer"><option value="1">On</option><option value="0">Off (no timer)</option></select></div>
         <div><label for="editQuizProctored">Proctored Mode</label>
           <select id="editQuizProctored"><option value="1">On</option><option value="0">Off</option></select></div>
-        <div><label>Proctoring Checks (select only what you want)</label>
+        <div class="proctor-field"><label>Proctoring Checks (select only what you want)</label>
         <div class="checklist-menu proctor-checklist" id="editProctorOptions">
           <label><input type="checkbox" id="editProctorSelectAll" checked> <b>Select All</b></label>
           <label><input type="checkbox" class="edit-proctor-option" value="camera" checked> Camera</label>
