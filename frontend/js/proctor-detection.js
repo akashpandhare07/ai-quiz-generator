@@ -29,6 +29,11 @@
   function IssueTracker(options) {
     options = options || {};
     this.requiredStreak = options.requiredStreak || 2;
+    // Per-type overrides, e.g. a mobile phone warns on the first clear
+    // detection while no-face needs a longer streak (students blink /
+    // look down briefly). Cooldowns can also differ per type.
+    this.requiredStreaks = options.requiredStreaks || {};
+    this.cooldowns = options.cooldowns || {};
     this.cooldownMs = options.cooldownMs == null ? 15000 : options.cooldownMs;
     this.streakType = null;
     this.streak = 0;
@@ -39,9 +44,12 @@
     if (!issue) { this.streakType = null; this.streak = 0; return null; }
     if (issue.type === this.streakType) this.streak++;
     else { this.streakType = issue.type; this.streak = 1; }
-    if (this.streak < this.requiredStreak) return null;
+    var required = this.requiredStreaks[issue.type] || this.requiredStreak;
+    if (this.streak < required) return null;
+    var cooldown = this.cooldowns[issue.type] == null
+      ? this.cooldownMs : this.cooldowns[issue.type];
     var last = this.lastWarnedAt[issue.type];
-    if (last != null && now - last < this.cooldownMs) return null;
+    if (last != null && now - last < cooldown) return null;
     this.lastWarnedAt[issue.type] = now;
     this.streak = 0; this.streakType = null;
     return issue;
@@ -50,7 +58,38 @@
     this.streakType = null; this.streak = 0; this.lastWarnedAt = {};
   };
 
-  var api = { evaluateFrame: evaluateFrame, IssueTracker: IssueTracker };
+  // Loud-audio monitor: warns only when the microphone level stays
+  // above `threshold` (RMS, 0..1) continuously for `sustainedMs`, so a
+  // short cough or one word does not warn but talking/shouting or a
+  // loud phone nearby does. Cooldown prevents warning spam.
+  function LoudAudioMonitor(options) {
+    options = options || {};
+    this.threshold = options.threshold == null ? 0.25 : options.threshold;
+    this.sustainedMs = options.sustainedMs == null ? 2000 : options.sustainedMs;
+    this.cooldownMs = options.cooldownMs == null ? 15000 : options.cooldownMs;
+    this.loudSince = null;
+    this.lastWarnedAt = null;
+  }
+  // level: RMS 0..1. Returns an issue object when a warning is due.
+  LoudAudioMonitor.prototype.observe = function (level, now) {
+    now = now == null ? Date.now() : now;
+    if (!(level > this.threshold)) { this.loudSince = null; return null; }
+    if (this.loudSince == null) this.loudSince = now;
+    if (now - this.loudSince < this.sustainedMs) return null;
+    if (this.lastWarnedAt != null && now - this.lastWarnedAt < this.cooldownMs) {
+      return null;
+    }
+    this.lastWarnedAt = now;
+    this.loudSince = null;
+    return { type: "loud-audio",
+             reason: "Loud audio detected. Please stay silent during the quiz" };
+  };
+  LoudAudioMonitor.prototype.reset = function () {
+    this.loudSince = null; this.lastWarnedAt = null;
+  };
+
+  var api = { evaluateFrame: evaluateFrame, IssueTracker: IssueTracker,
+              LoudAudioMonitor: LoudAudioMonitor };
   global.ProctorDetection = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

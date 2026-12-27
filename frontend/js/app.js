@@ -8,6 +8,7 @@ const API = location.protocol.startsWith("http")
 const $ = (id) => document.getElementById(id);
 let difficulty = "medium", quiz = null, current = 0, answers = [];
 let timerId = null, secondsLeft = 0, startedAt = 0, lastResult = null;
+let questionSecondsLeft = [], lastTickAt = 0;
 let currentUser = null, loginRole = "admin", pendingQuiz = null;
 let quizSettings = { timer_per_question: 0, proctored: true };
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
@@ -20,8 +21,18 @@ const proctor = {
   enabled: false, active: false, warnings: 0, away: false,
   stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
   detectTimer: null, detecting: false, faceDetector: null, cocoModel: null,
+  // A clearly detected mobile phone warns on the first check; a second
+  // person needs 2 checks and no-face needs 3 (brief look-downs are OK).
   tracker: window.ProctorDetection
-    ? new window.ProctorDetection.IssueTracker({ requiredStreak: 2, cooldownMs: 15000 })
+    ? new window.ProctorDetection.IssueTracker({
+        requiredStreak: 2, cooldownMs: 15000,
+        requiredStreaks: { phone: 1, "second-person": 2, "no-face": 3 },
+        cooldowns: { phone: 10000 },
+      })
+    : null,
+  loudMonitor: window.ProctorDetection
+    ? new window.ProctorDetection.LoudAudioMonitor(
+        { threshold: 0.2, sustainedMs: 2000, cooldownMs: 15000 })
     : null,
 };
 
@@ -131,9 +142,26 @@ function startMicLevel(stream) {
     const data = new Uint8Array(analyser.frequencyBinCount);
     proctor.micTimer = setInterval(() => {
       analyser.getByteTimeDomainData(data);
-      let peak = 0;
-      data.forEach((v) => { peak = Math.max(peak, Math.abs(v - 128)); });
+      let peak = 0, sumSq = 0;
+      data.forEach((v) => {
+        const d = (v - 128) / 128;
+        peak = Math.max(peak, Math.abs(v - 128));
+        sumSq += d * d;
+      });
+      const rms = Math.sqrt(sumSq / data.length); // 0..1 loudness
       $("micLevelBar").style.width = `${Math.min(100, peak * 2)}%`;
+      $("micLevelBar").style.background = rms > 0.2 ? "var(--bad)" : "var(--ok)";
+      if (proctor.active && proctor.loudMonitor) {
+        const issue = proctor.loudMonitor.observe(rms);
+        if (issue) {
+          $("audioStatus").textContent = "Audio: loud sound detected (warning given)";
+          addWarning(issue.reason);
+        } else if (rms > 0.2) {
+          $("audioStatus").textContent = "Audio: too loud, please stay silent...";
+        } else {
+          $("audioStatus").textContent = "Audio: normal";
+        }
+      }
     }, 120);
   } catch { /* level meter is optional */ }
 }
@@ -167,8 +195,13 @@ async function setupDetection() {
     } catch { /* offline or blocked: face detection may still work */ }
   }
   if (window.cocoSsd && !proctor.cocoModel) {
-    try { proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" }); }
-    catch { proctor.cocoModel = null; }
+    // mobilenet_v2 is more accurate for small objects like a mobile
+    // phone than the lite model; fall back to lite if it cannot load.
+    try { proctor.cocoModel = await window.cocoSsd.load({ base: "mobilenet_v2" }); }
+    catch {
+      try { proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" }); }
+      catch { proctor.cocoModel = null; }
+    }
   }
   if (!proctor.active) return;
   if (!proctor.faceDetector && !proctor.cocoModel) {
@@ -177,7 +210,7 @@ async function setupDetection() {
   }
   status("AI proctoring: watching for second person, mobile phone and no face");
   clearInterval(proctor.detectTimer);
-  proctor.detectTimer = setInterval(runDetection, 2500);
+  proctor.detectTimer = setInterval(runDetection, 1200);
   runDetection();
 }
 async function runDetection() {
@@ -186,22 +219,28 @@ async function runDetection() {
   if (!video.srcObject || video.readyState < 2) return;
   proctor.detecting = true;
   try {
-    let faceCount = null, personCount = null, phoneDetected = false;
+    let faceCount = null, personCount = null, phoneDetected = false, phoneScore = 0;
     if (proctor.faceDetector) {
       try { faceCount = (await proctor.faceDetector.detect(video)).length; }
       catch { faceCount = null; }
     }
     if (proctor.cocoModel) {
       try {
-        const preds = await proctor.cocoModel.detect(video);
-        personCount = preds.filter((p) => p.class === "person" && p.score > 0.6).length;
-        phoneDetected = preds.some((p) => p.class === "cell phone" && p.score > 0.6);
+        // Low min-score + phone threshold: phones are small and were
+        // missed at 0.6. A phone above 0.35 counts as detected.
+        const preds = await proctor.cocoModel.detect(video, 20, 0.3);
+        personCount = preds.filter((p) => p.class === "person" && p.score > 0.5).length;
+        const phones = preds.filter((p) => p.class === "cell phone" && p.score > 0.35);
+        phoneDetected = phones.length > 0;
+        phoneScore = phones.length ? Math.max(...phones.map((p) => p.score)) : 0;
       } catch { personCount = null; }
     }
     if (!proctor.active) return;
     const issue = window.ProctorDetection.evaluateFrame({ faceCount, personCount, phoneDetected });
     $("detectionStatus").textContent = issue
-      ? `AI proctoring: ${issue.reason}`
+      ? `AI proctoring: ${issue.reason}` +
+        (issue.type === "phone" && phoneScore
+          ? ` (${Math.round(phoneScore * 100)}% confidence)` : "")
       : "AI proctoring: face detected, no phone or second person";
     const warn = proctor.tracker && proctor.tracker.observe(issue);
     if (warn) addWarning(warn.reason);
@@ -213,6 +252,7 @@ function stopDetection() {
   clearInterval(proctor.detectTimer); proctor.detectTimer = null;
   proctor.detecting = false;
   if (proctor.tracker) proctor.tracker.reset();
+  if (proctor.loudMonitor) proctor.loudMonitor.reset();
 }
 function stopCameraMic() {
   stopDetection();
@@ -237,6 +277,7 @@ async function startProctor() {
   $("cameraStatus").textContent = "Camera: starting...";
   $("micStatus").textContent = "Microphone: starting...";
   $("detectionStatus").textContent = "AI proctoring: starting detection...";
+  $("audioStatus").textContent = "Audio: listening for loud sound...";
   try {
     await document.documentElement.requestFullscreen();
   } catch {
@@ -290,15 +331,10 @@ function setLoginRole(role) {
     ? "Admins add notes, generate quizzes, and share the quiz access code with students."
     : "Students attempt quizzes published by the Admin, using the access code given by the Admin.";
   $("loginBtn").textContent = isAdmin ? "Login as Admin" : "Login as Student";
-  $("fillDemoBtn").textContent = isAdmin ? "Fill Demo Admin Login" : "Fill Demo Student Login";
   $("loginError").classList.add("hidden");
 }
 $("loginTabs").onclick = (e) => {
   if (e.target.tagName === "BUTTON") setLoginRole(e.target.dataset.role);
-};
-$("fillDemoBtn").onclick = () => {
-  $("username").value = loginRole;
-  $("password").value = loginRole === "admin" ? "admin123" : "student123";
 };
 $("loginForm").onsubmit = async (e) => {
   e.preventDefault();
@@ -314,6 +350,33 @@ $("loginForm").onsubmit = async (e) => {
     $("loginError").classList.remove("hidden");
   }
 };
+$("showSignupBtn").onclick = () => {
+  $("loginForm").classList.add("hidden");
+  $("signupForm").classList.remove("hidden");
+};
+$("hideSignupBtn").onclick = () => {
+  $("signupForm").classList.add("hidden");
+  $("loginForm").classList.remove("hidden");
+};
+$("signupForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("signupError").classList.add("hidden");
+  $("signupMsg").classList.add("hidden");
+  try {
+    const res = await api("/api/signup", { method: "POST", body: JSON.stringify({
+      name: $("signupName").value.trim(),
+      username: $("signupUsername").value.trim(),
+      email: $("signupEmail").value.trim(),
+      password: $("signupPassword").value,
+    })});
+    $("signupPassword").value = "";
+    $("signupMsg").textContent = res.message;
+    $("signupMsg").classList.remove("hidden");
+  } catch (err) {
+    $("signupError").textContent = err.message;
+    $("signupError").classList.remove("hidden");
+  }
+};
 $("logoutBtn").onclick = async () => {
   clearInterval(timerId); stopProctor();
   try { await api("/api/logout", { method: "POST", body: "{}" }); } catch { /* still log out locally */ }
@@ -322,7 +385,9 @@ $("logoutBtn").onclick = async () => {
 };
 function showLogin() {
   pendingQuiz = null;
-  ["inputSection", "studentSection", "codeSection", "adminQuizzesSection", "quizSection",
+  $("heroSection").classList.add("hidden");
+  ["inputSection", "studentSection", "codeSection", "instructionsSection",
+   "adminQuizzesSection", "adminStudentsSection", "quizSection",
    "resultSection", "historySection"].forEach((id) => $(id).classList.add("hidden"));
   $("loginSection").classList.remove("hidden");
   $("userBadge").classList.add("hidden");
@@ -332,12 +397,15 @@ function showLogin() {
 function showDashboard() {
   pendingQuiz = null;
   $("loginSection").classList.add("hidden");
+  $("heroSection").classList.remove("hidden");
   $("codeSection").classList.add("hidden");
+  $("instructionsSection").classList.add("hidden");
   $("quizSection").classList.add("hidden");
   $("resultSection").classList.add("hidden");
   const isAdmin = currentUser.role === "admin";
   $("inputSection").classList.toggle("hidden", !isAdmin);
   $("adminQuizzesSection").classList.toggle("hidden", !isAdmin);
+  $("adminStudentsSection").classList.toggle("hidden", !isAdmin);
   $("studentSection").classList.toggle("hidden", isAdmin);
   $("userBadge").innerHTML =
     `${esc(currentUser.display_name || currentUser.username)} <span class="role-pill">${esc(currentUser.role)}</span>`;
@@ -345,8 +413,18 @@ function showDashboard() {
   $("logoutBtn").classList.remove("hidden");
   setStep(1);
   loadQuizLists();
+  if (isAdmin) loadAdminStudents();
   loadHistory();
   window.scrollTo({ top: 0, behavior: "smooth" });
+}
+function timerText(q) {
+  const per = Number(q.timer_per_question || 0);
+  if (!per) return "No timer";
+  const total = per * Number(q.question_count || 0);
+  const totalText = total >= 60
+    ? `${Math.floor(total / 60)} min${total % 60 ? " " + (total % 60) + " sec" : ""}`
+    : `${total} sec`;
+  return `${per} sec/question (total ${totalText})`;
 }
 async function loadQuizLists() {
   if (!currentUser) return;
@@ -354,7 +432,7 @@ async function loadQuizLists() {
     const { quizzes } = await api("/api/quizzes");
     const meta = (q) =>
       `${esc(q.difficulty)} &middot; ${q.question_count} questions &middot; ` +
-      `${q.timer_per_question ? q.timer_per_question + " sec/question" : "No timer"} &middot; ` +
+      `${timerText(q)} &middot; ` +
       `Proctored: ${q.proctored ? "On" : "Off"}<br>Published ${new Date(q.created_at).toLocaleString()}`;
     if (currentUser.role === "admin") {
       // Only the Admin sees each quiz's access code, to share with students.
@@ -378,6 +456,60 @@ async function loadQuizLists() {
     }
   } catch (e) { showError(e.message); }
 }
+async function loadAdminStudents() {
+  if (!currentUser || currentUser.role !== "admin") return;
+  try {
+    const { students, pending_requests } = await api("/api/admin/students");
+    $("pendingRequests").innerHTML = pending_requests.length
+      ? pending_requests.map((st) =>
+        `<div class="quiz-item"><div><h3>${esc(st.display_name)}</h3>
+         <div class="quiz-meta">User ID: ${esc(st.username)}<br>Email: ${esc(st.email || "-")}` +
+        `${st.created_at ? "<br>Requested " + new Date(st.created_at).toLocaleString() : ""}</div></div>
+         <div class="quiz-actions">
+         <button class="btn primary" type="button" data-approve="${esc(st.username)}">Approve</button>
+         <button class="btn secondary" type="button" data-reject="${esc(st.username)}">Reject</button>
+         </div></div>`).join("")
+      : `<p class="muted">No pending account requests.</p>`;
+    document.querySelectorAll("[data-approve]").forEach((b) =>
+      { b.onclick = () => decideSignup(b.dataset.approve, "approve"); });
+    document.querySelectorAll("[data-reject]").forEach((b) =>
+      { b.onclick = () => decideSignup(b.dataset.reject, "reject"); });
+    $("studentList").innerHTML = students.length
+      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID</th><th>Email</th><th>Status</th></tr>` +
+        students.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td>${esc(st.username)}</td>` +
+          `<td>${esc(st.email || "-")}</td><td>${esc(st.status)}</td></tr>`).join("") + "</table></div>"
+      : `<p class="muted">No student accounts yet.</p>`;
+  } catch (e) { showError(e.message); }
+}
+async function decideSignup(username, action) {
+  try {
+    const res = await api(
+      `/api/admin/signup-requests/${encodeURIComponent(username)}/${action}`,
+      { method: "POST", body: "{}" });
+    $("adminStudentsMsg").textContent = res.message;
+    $("adminStudentsMsg").classList.remove("hidden");
+    loadAdminStudents();
+  } catch (e) { alert(e.message); }
+}
+$("createStudentForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("createStudentError").classList.add("hidden");
+  try {
+    const res = await api("/api/admin/students", { method: "POST", body: JSON.stringify({
+      name: $("newStudentName").value.trim(),
+      username: $("newStudentUsername").value.trim(),
+      email: $("newStudentEmail").value.trim(),
+      password: $("newStudentPassword").value,
+    })});
+    $("adminStudentsMsg").textContent = res.message;
+    $("adminStudentsMsg").classList.remove("hidden");
+    e.target.reset();
+    loadAdminStudents();
+  } catch (err) {
+    $("createStudentError").textContent = err.message;
+    $("createStudentError").classList.remove("hidden");
+  }
+};
 $("refreshQuizzesBtn").onclick = loadQuizLists;
 $("refreshAdminQuizzesBtn").onclick = loadQuizLists;
 async function copyText(text, btn) {
@@ -408,6 +540,55 @@ function showCodeEntry(quizId, title) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 $("cancelCodeBtn").onclick = () => showDashboard();
+$("cancelInstructionsBtn").onclick = () => showDashboard();
+$("agreeCheckbox").onchange = () => {
+  $("startQuizBtn").disabled = !$("agreeCheckbox").checked;
+};
+function showInstructions(meta, code) {
+  pendingQuiz = { quiz_id: meta.quiz_id, title: meta.title, access_code: code };
+  $("instructionsQuizTitle").textContent = meta.title || "Quiz";
+  $("instructionsMeta").textContent =
+    `${meta.question_count} questions - ${timerText(meta)} - ` +
+    `Proctored Mode: ${meta.proctored ? "On (camera + microphone)" : "Off"}`;
+  $("agreeCheckbox").checked = false;
+  $("startQuizBtn").disabled = true;
+  $("instructionsError").classList.add("hidden");
+  $("codeSection").classList.add("hidden");
+  $("studentSection").classList.add("hidden");
+  $("historySection").classList.add("hidden");
+  $("instructionsSection").classList.remove("hidden");
+  setStep(1);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+$("startQuizBtn").onclick = async () => {
+  if (!pendingQuiz || !$("agreeCheckbox").checked) return;
+  $("startQuizBtn").disabled = true;
+  try {
+    quiz = await api(`/api/quizzes/${encodeURIComponent(pendingQuiz.quiz_id)}/start`, {
+      method: "POST",
+      body: JSON.stringify({ access_code: pendingQuiz.access_code, agreed: true }),
+    });
+    pendingQuiz = null;
+    quizSettings = { timer_per_question: quiz.timer_per_question, proctored: quiz.proctored };
+    answers = Array(quiz.questions.length).fill(null);
+    questionSecondsLeft = Array(quiz.questions.length)
+      .fill(Number(quiz.timer_per_question || 0));
+    current = 0; startedAt = Date.now(); submitting = false;
+    $("instructionsSection").classList.add("hidden");
+    $("codeSection").classList.add("hidden");
+    $("studentSection").classList.add("hidden");
+    $("resultSection").classList.add("hidden");
+    $("historySection").classList.add("hidden");
+    $("quizSection").classList.remove("hidden");
+    $("quizTitle").textContent = quiz.title || `Quiz (${quiz.difficulty})`;
+    setStep(2); startTimer(); renderQuestion(); startProctor();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (err) {
+    $("instructionsError").textContent = err.message;
+    $("instructionsError").classList.remove("hidden");
+    $("startQuizBtn").disabled = !$("agreeCheckbox").checked;
+  }
+};
 $("codeForm").onsubmit = async (e) => {
   e.preventDefault();
   if (!pendingQuiz) return;
@@ -419,21 +600,12 @@ $("codeForm").onsubmit = async (e) => {
   }
   $("startWithCodeBtn").disabled = true;
   try {
-    quiz = await api(`/api/quizzes/${encodeURIComponent(pendingQuiz.quiz_id)}/start`, {
-      method: "POST", body: JSON.stringify({ access_code: code }),
-    });
-    pendingQuiz = null;
-    quizSettings = { timer_per_question: quiz.timer_per_question, proctored: quiz.proctored };
-    answers = Array(quiz.questions.length).fill(null);
-    current = 0; startedAt = Date.now(); submitting = false;
-    $("codeSection").classList.add("hidden");
-    $("studentSection").classList.add("hidden");
-    $("resultSection").classList.add("hidden");
-    $("historySection").classList.add("hidden");
-    $("quizSection").classList.remove("hidden");
-    $("quizTitle").textContent = quiz.title || `Quiz (${quiz.difficulty})`;
-    setStep(2); startTimer(); renderQuestion(); startProctor();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    // Code is correct: show instructions + agreement before starting.
+    const meta = await api(
+      `/api/quizzes/${encodeURIComponent(pendingQuiz.quiz_id)}/verify-code`, {
+        method: "POST", body: JSON.stringify({ access_code: code }),
+      });
+    showInstructions(meta, code);
   } catch (err) {
     // Wrong code: stay on the code screen, quiz does not start.
     $("codeError").textContent = err.message;
@@ -497,7 +669,7 @@ $("generateBtn").onclick = async () => {
     const published = await api("/api/generate", { method: "POST", body: JSON.stringify({
       notes: $("notes").value, title: $("quizTitleInput").value.trim(), difficulty,
       count: Number($("count").value), shuffle: $("shuffle").value === "1",
-      timer_per_question: Number($("timer").value),
+      timer_per_question: Math.max(0, Math.min(600, Number($("timer").value) || 0)),
       proctored: $("proctored").value === "1",
     })});
     showError("");
@@ -518,20 +690,50 @@ $("generateBtn").onclick = async () => {
   }
 };
 
+function fmtClock(totalSeconds) {
+  const t = Math.max(0, Math.ceil(totalSeconds));
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+}
+function updateTimerDisplay() {
+  const per = Number(quizSettings.timer_per_question || 0);
+  $("timerBox").classList.toggle("hidden", !per);
+  if (!per || !quiz) return;
+  const qLeft = questionSecondsLeft[current] || 0;
+  const totalLeft = questionSecondsLeft.reduce((a, b) => a + b, 0);
+  $("questionTimerDisplay").textContent =
+    `Question ${current + 1} time left: ${Math.ceil(qLeft)} sec`;
+  $("questionTimerDisplay").classList.toggle("timer-low", qLeft <= 10);
+  $("timerDisplay").textContent =
+    `${per} sec/question - Total time left: ${fmtClock(totalLeft)}`;
+}
 function startTimer() {
   clearInterval(timerId);
   const per = Number(quizSettings.timer_per_question || 0);
-  $("timerDisplay").classList.toggle("hidden", !per);
+  updateTimerDisplay();
   if (!per) return;
-  secondsLeft = per * quiz.questions.length;
-  const tick = () => {
-    $("timerDisplay").textContent =
-      `Time left: ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`;
-    if (secondsLeft-- <= 0) { clearInterval(timerId); submitQuiz(); }
-  };
-  tick(); timerId = setInterval(tick, 1000);
+  lastTickAt = Date.now();
+  timerId = setInterval(() => {
+    if (!quiz || submitting) return;
+    const now = Date.now();
+    const elapsed = (now - lastTickAt) / 1000;
+    lastTickAt = now;
+    questionSecondsLeft[current] =
+      Math.max(0, (questionSecondsLeft[current] || 0) - elapsed);
+    updateTimerDisplay();
+    if (questionSecondsLeft[current] <= 0) {
+      // Time for this question is over: move on automatically, or
+      // auto-submit if this was the last question.
+      if (current < quiz.questions.length - 1) {
+        current++;
+        renderQuestion();
+        updateTimerDisplay();
+      } else {
+        clearInterval(timerId);
+        submitQuiz();
+      }
+    }
+  }, 250);
 }
-
 function renderQuestion() {
   const q = quiz.questions[current];
   $("questionMeta").textContent = `Question ${current + 1} of ${quiz.questions.length}`;
@@ -545,19 +747,29 @@ function renderQuestion() {
     btn.onclick = () => { answers[current] = opt; renderQuestion(); };
     $("options").appendChild(btn);
   });
+  // Status palette only: one question at a time, Next only, there is
+  // no going back to a previous question.
   $("palette").innerHTML = "";
   quiz.questions.forEach((_, i) => {
-    const b = document.createElement("button");
+    const b = document.createElement("span");
     b.textContent = i + 1;
-    b.className = (answers[i] ? "answered " : "") + (i === current ? "current" : "");
-    b.onclick = () => { current = i; renderQuestion(); };
+    b.className = "palette-dot " + (answers[i] ? "answered " : "") +
+      (i === current ? "current" : "");
     $("palette").appendChild(b);
   });
-  $("prevBtn").disabled = current === 0;
-  $("nextBtn").disabled = current === quiz.questions.length - 1;
+  const isLast = current === quiz.questions.length - 1;
+  $("nextBtn").classList.toggle("hidden", isLast);
+  $("submitBtn").classList.toggle("hidden", !isLast);
+  updateTimerDisplay();
 }
-$("prevBtn").onclick = () => { current--; renderQuestion(); };
-$("nextBtn").onclick = () => { current++; renderQuestion(); };
+$("nextBtn").onclick = () => {
+  if (!quiz || current >= quiz.questions.length - 1) return;
+  if (!answers[current] &&
+      !confirm("You have not answered this question. You cannot come back " +
+               "to it. Move to the next question?")) return;
+  current++;
+  renderQuestion();
+};
 $("submitBtn").onclick = () => {
   const left = answers.filter((a) => !a).length;
   if (left && !confirm(`${left} question(s) are unanswered. Submit anyway?`)) return;
@@ -575,6 +787,7 @@ async function submitQuiz() {
     lastResult = await api("/api/submit", { method: "POST", body: JSON.stringify({
       quiz_id: quiz.quiz_id, answers,
       time_taken_seconds: Math.round((Date.now() - startedAt) / 1000),
+      warnings, auto_submitted: autoSubmitted,
     })});
     $("quizSection").classList.add("hidden");
     $("resultSection").classList.remove("hidden");
@@ -619,16 +832,25 @@ async function loadHistory() {
   if (!currentUser) return;
   try {
     const { attempts } = await api("/api/history");
-    if (!attempts.length) { $("historySection").classList.add("hidden"); return; }
     const isAdmin = currentUser.role === "admin";
     $("historySection").querySelector("h2").textContent =
       isAdmin ? "Student Attempts" : "My Recent Attempts";
     $("historySection").classList.remove("hidden");
+    if (!attempts.length) {
+      $("history").innerHTML = `<p class="muted">No quiz attempts yet.</p>`;
+      return;
+    }
     $("history").innerHTML =
-      `<table><tr><th>Date</th>${isAdmin ? "<th>Student</th>" : ""}<th>Score</th><th>Correct</th><th>Time</th></tr>` +
-      attempts.map((a) => `<tr><td>${new Date(a.created_at).toLocaleString()}</td>` +
-        `${isAdmin ? `<td>${esc(a.student || "-")}</td>` : ""}` +
-        `<td>${a.score}%</td><td>${a.correct}/${a.total}</td><td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table>";
+      `<div class="table-wrap"><table><tr>${isAdmin ? "<th>Student</th>" : ""}<th>Quiz</th>` +
+      `<th>Submitted</th><th>Score</th><th>Correct</th><th>Warnings</th><th>Time Taken</th></tr>` +
+      attempts.map((a) =>
+        `<tr>${isAdmin ? `<td>${esc(a.student_name || a.student || "-")}` +
+          `${a.student_name && a.student ? `<br><small class="muted">${esc(a.student)}</small>` : ""}</td>` : ""}` +
+        `<td>${esc(a.quiz_title || "Quiz")}</td>` +
+        `<td>${new Date(a.submitted_at || a.created_at).toLocaleString()}</td>` +
+        `<td>${a.score}%</td><td>${a.correct}/${a.total}</td>` +
+        `<td>${a.warnings || 0} / ${MAX_WARNINGS}${a.auto_submitted ? "<br><small>Auto-submitted</small>" : ""}</td>` +
+        `<td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table></div>";
   } catch { /* history is optional */ }
 }
 checkHealth();
