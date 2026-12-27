@@ -25,6 +25,9 @@ API:
   GET  /api/me              current logged-in user
   GET  /api/sample          sample notes (admin)
   POST /api/analyze         {notes} -> content analysis (admin)
+  POST /api/extract-notes   multipart file -> notes text extracted
+                            server-side from PDF/DOCX/PPTX/XLSX/ODT/
+                            ODP/ODS/TXT/MD/CSV/HTML/RTF (admin)
   POST /api/generate        {notes, title, difficulty, count, shuffle,
                              timer_per_question and/or total_time_seconds,
                              proctored, branch, class_name,
@@ -84,6 +87,7 @@ from functools import wraps
 from flask import Flask, jsonify, request, send_from_directory, session
 
 import database
+from document_extract import ExtractError, extract_notes
 from quiz_engine import SAMPLE_NOTES, analyze_notes, evaluate, generate_quiz
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -109,8 +113,8 @@ app.config.update(
         or os.environ.get("RENDER_EXTERNAL_URL")),
     PERMANENT_SESSION_LIFETIME=12 * 60 * 60,
     # Reject absurd request bodies instead of tying up a worker
-    # thread (largest legit body: notes text or a warning snapshot).
-    MAX_CONTENT_LENGTH=4 * 1024 * 1024,
+    # thread (largest legit body: a 10 MB notes document upload).
+    MAX_CONTENT_LENGTH=11 * 1024 * 1024,
 )
 # Compact JSON: smaller payloads for 100-200 students on one instance.
 app.json.compact = True
@@ -578,6 +582,43 @@ def _decide_signup(username, approved):
 @login_required("admin")
 def sample():
     return jsonify({"notes": SAMPLE_NOTES})
+
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB notes document
+
+
+@app.errorhandler(413)
+def _too_large(_error):
+    return jsonify({"error": "File is too large (max 10 MB)."}), 413
+
+
+@app.post("/api/extract-notes")
+@login_required("admin")
+def extract_notes_upload():
+    """Admin uploads any document as notes; text is extracted here.
+
+    The file is read in memory only (never saved), size/type checked,
+    and the extracted text is returned for the Admin to review/edit
+    in the notes box before generating - nothing is published yet.
+    """
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return jsonify({"error": "Please choose a document file."}), 400
+    user = current_user()
+    key = f"extract:{user['username']}:{_client_ip()}"
+    if _rate_limited(key, 30, 3600):
+        return jsonify({"error": "Too many uploads. Please wait a "
+                        "while and try again."}), 429
+    _rate_hit(key)
+    data = upload.stream.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        return jsonify({"error": "File is too large (max 10 MB)."}), 413
+    try:
+        result = extract_notes(upload.filename, data)
+    except ExtractError as exc:
+        return jsonify({"error": str(exc)}), 400
+    result["filename"] = upload.filename.rsplit("/", 1)[-1][:120]
+    return jsonify(result)
 
 
 @app.post("/api/analyze")
