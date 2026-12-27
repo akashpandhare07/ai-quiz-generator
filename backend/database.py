@@ -4,6 +4,7 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -34,6 +35,9 @@ DB_PATH = os.environ.get(
 DEMO_ADMIN_USERNAME = "admin"
 PRIMARY_ADMIN_USERNAME = os.environ.get(
     "PRIMARY_ADMIN_USERNAME", "akashpandhare8530@gmail.com")
+# Registered email for Forgot Password OTPs. Set this on the host
+# when the Admin username itself is not an email address.
+PRIMARY_ADMIN_EMAIL = (os.environ.get("PRIMARY_ADMIN_EMAIL") or "").strip().lower() or None
 PRIMARY_ADMIN_NAME = "Akash Rajendra Pandhare"
 
 # Group member student accounts (PRN = user ID, CSE branch, TE class,
@@ -178,6 +182,10 @@ def init_db():
         _add_column_if_missing(conn, "users", "branch", "TEXT")
         _add_column_if_missing(conn, "users", "class_name", "TEXT")
         _add_column_if_missing(conn, "users", "contact_number", "TEXT")
+        # Bumped on every password reset/change so sessions opened
+        # with the old password stop working immediately.
+        _add_column_if_missing(
+            conn, "users", "session_version", "INTEGER DEFAULT 0")
         # Soft delete for student removal: a removed student can no
         # longer log in and disappears from the Admin's student list,
         # but the row is kept so past attempts and warning photo proof
@@ -224,8 +232,24 @@ def init_db():
                 value TEXT
             )"""
         )
+        # Forgot Password OTPs: only a salted hash of the 6-digit
+        # code is stored, with expiry + attempt cap enforced in
+        # reset_password_with_code(). One live code per account.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS password_reset_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                created_at REAL NOT NULL,
+                used_at REAL
+            )"""
+        )
         conn.execute("UPDATE users SET status = 'approved'"
                      " WHERE status IS NULL OR status = ''")
+        conn.execute("UPDATE users SET session_version = 0"
+                     " WHERE session_version IS NULL")
         # Indexes for the hot paths (login, quiz list, one-attempt
         # check, history, warnings, notification counts). COLLATE
         # NOCASE matches the case-insensitive PRN/email lookups.
@@ -248,6 +272,8 @@ def init_db():
             " ON warning_events(student COLLATE NOCASE, id DESC)",
             "CREATE INDEX IF NOT EXISTS idx_warnings_quiz_student"
             " ON warning_events(quiz_id, student COLLATE NOCASE, attempt_id)",
+            "CREATE INDEX IF NOT EXISTS idx_password_reset_user"
+            " ON password_reset_codes(user_id, used_at, id DESC)",
         ):
             conn.execute(stmt)
         # Backfill an access code for quizzes published before this feature.
@@ -262,7 +288,7 @@ def init_db():
         # Existing rows keep their password; role/status are repaired.
         def _seed(username, password, role, display_name,
                   branch=None, class_name=None, keep_display=False,
-                  seed_key=None):
+                  seed_key=None, email=None):
             # A seeded Admin who changed their username in Admin
             # Settings keeps the new username: seeding must find that
             # row instead of recreating the old env username as a
@@ -275,6 +301,13 @@ def init_db():
                     effective_username = stored
                 password_overridden = _get_setting(
                     conn, f"seed_password_overridden:{seed_key}") == "1"
+            # A password set via Forgot Password (any seeded account,
+            # incl. group-member students) must not be reverted to
+            # the env seed password on restart.
+            if _get_setting(
+                    conn, "password_overridden:"
+                    + effective_username.lower()) == "1":
+                password_overridden = True
             row = conn.execute(
                 "SELECT id, password_hash FROM users"
                 " WHERE username = ? COLLATE NOCASE",
@@ -303,16 +336,24 @@ def init_db():
                     + " WHERE id = ?",
                     (role, row["id"]) if keep_display
                     else (role, display_name, row["id"]))
+                if email:
+                    # Fill a missing registered email (Forgot
+                    # Password needs one); never overwrite an email
+                    # the Admin set in Admin Settings.
+                    conn.execute(
+                        "UPDATE users SET email = ? WHERE id = ?"
+                        " AND (email IS NULL OR email = '')",
+                        (email, row["id"]))
             elif not password:
                 print(f"WARNING: seed account {effective_username} not "
                       "created: its password env var is not set.")
             else:
                 conn.execute(
                     "INSERT INTO users (username, password_hash, role,"
-                    " display_name, status, branch, class_name)"
-                    " VALUES (?, ?, ?, ?, 'approved', ?, ?)",
+                    " display_name, status, branch, class_name, email)"
+                    " VALUES (?, ?, ?, ?, 'approved', ?, ?, ?)",
                     (effective_username, _hash_password(password), role,
-                     display_name, branch, class_name))
+                     display_name, branch, class_name, email))
         demo_password = os.environ.get("DEMO_ADMIN_PASSWORD")
         if demo_password:
             _seed(DEMO_ADMIN_USERNAME, demo_password,
@@ -329,7 +370,10 @@ def init_db():
                          (DEMO_ADMIN_USERNAME, demo_username))
         _seed(PRIMARY_ADMIN_USERNAME,
               os.environ.get("PRIMARY_ADMIN_PASSWORD"),
-              "admin", PRIMARY_ADMIN_NAME, seed_key="primary_admin")
+              "admin", PRIMARY_ADMIN_NAME, seed_key="primary_admin",
+              email=PRIMARY_ADMIN_EMAIL or (
+                  PRIMARY_ADMIN_USERNAME.lower()
+                  if "@" in PRIMARY_ADMIN_USERNAME else None))
         group_passwords = _group_member_passwords()
         for username, display_name in GROUP_MEMBER_USERS:
             # keep_display: Admin edits to a member's name/branch/class
@@ -346,6 +390,8 @@ def _public_user(row):
             "email": row["email"], "status": row["status"] or "approved",
             "branch": row["branch"], "class_name": row["class_name"],
             "contact_number": row["contact_number"],
+            "session_version": (row["session_version"]
+                                if "session_version" in row.keys() else 0) or 0,
             "created_at": row["created_at"],
             "notification_status": row["notification_status"],
             "notification_message": row["notification_message"]}
@@ -364,7 +410,7 @@ def authenticate(username, password):
             # wins over an email match if both somehow exist.
             "SELECT username, password_hash, role, display_name, email,"
             " status, created_at, notification_status, notification_message,"
-            " branch, class_name, contact_number"
+            " branch, class_name, contact_number, session_version"
             " FROM users WHERE deleted_at IS NULL"
             " AND (username = ? COLLATE NOCASE"
             " OR email = ? COLLATE NOCASE)"
@@ -395,7 +441,7 @@ def get_user(username):
         row = conn.execute(
             "SELECT username, role, display_name, email,"
             " status, created_at, notification_status, notification_message,"
-            " branch, class_name, contact_number"
+            " branch, class_name, contact_number, session_version"
             " FROM users WHERE username = ? COLLATE NOCASE"
             " AND deleted_at IS NULL",
             (username,),
@@ -450,9 +496,13 @@ def update_admin_account(current_username, current_password,
         if new_password:
             conn.execute(
                 "UPDATE users SET username = ?, email = ?,"
-                " password_hash = ? WHERE id = ?",
+                " password_hash = ?,"
+                " session_version = COALESCE(session_version, 0) + 1"
+                " WHERE id = ?",
                 (new_username, new_email, _hash_password(new_password),
                  row["id"]))
+            _set_setting(conn, "password_overridden:"
+                         + new_username.lower(), "1")
         else:
             conn.execute(
                 "UPDATE users SET username = ?, email = ? WHERE id = ?",
@@ -479,6 +529,130 @@ def update_admin_account(current_username, current_password,
                 _set_setting(
                     conn, f"seed_password_overridden:{seed_key}", "1")
     return get_user(new_username)
+
+
+RESET_CODE_TTL_SECONDS = 600       # OTP valid for 10 minutes
+RESET_CODE_MAX_ATTEMPTS = 5        # wrong guesses before it dies
+
+
+def find_password_reset_user(identifier, role=None):
+    """Internal lookup for Forgot Password (never returned to client).
+
+    Only an approved, non-removed account WITH a registered email
+    can receive an OTP. Identifier may be username/PRN or email;
+    role, when given, must match the login panel used. Returns None
+    otherwise - the caller answers generically either way, so this
+    cannot be used to enumerate accounts.
+    """
+    identifier = (identifier or "").strip()
+    if not identifier:
+        return None
+    query = (
+        "SELECT id, username, role, display_name, email FROM users"
+        " WHERE deleted_at IS NULL AND status = 'approved'"
+        " AND email IS NOT NULL AND email != ''"
+        " AND (username = ? COLLATE NOCASE"
+        " OR email = ? COLLATE NOCASE)")
+    params = [identifier, identifier]
+    if role in ("admin", "student"):
+        query += " AND role = ?"
+        params.append(role)
+    query += (" ORDER BY CASE WHEN username = ? COLLATE NOCASE"
+              " THEN 0 ELSE 1 END LIMIT 1")
+    params.append(identifier)
+    with _connect() as conn:
+        row = conn.execute(query, params).fetchone()
+    if not row:
+        return None
+    return {"id": row["id"], "username": row["username"],
+            "role": row["role"], "display_name": row["display_name"],
+            "email": row["email"]}
+
+
+def create_password_reset_code(user_id, code):
+    """Store a hashed OTP, invalidating any earlier unused code."""
+    now = time.time()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE password_reset_codes SET used_at = ?"
+            " WHERE user_id = ? AND used_at IS NULL", (now, user_id))
+        # Opportunistic cleanup so the table cannot grow unbounded.
+        conn.execute(
+            "DELETE FROM password_reset_codes WHERE expires_at < ?",
+            (now - 86400,))
+        conn.execute(
+            "INSERT INTO password_reset_codes"
+            " (user_id, code_hash, expires_at, attempts, created_at)"
+            " VALUES (?, ?, ?, 0, ?)",
+            (user_id, _hash_password(code),
+             now + RESET_CODE_TTL_SECONDS, now))
+
+
+def reset_password_with_code(identifier, role, code, new_password):
+    """Verify the OTP and set the new password. True on success.
+
+    Every failure (no such account, no/expired/used code, wrong
+    code, too many guesses) returns the same False. A correct code
+    works once only; the password change bumps session_version so
+    existing logins are signed out, and is remembered so restart
+    seeding does not revert a seeded account to its env password.
+    """
+    user = find_password_reset_user(identifier, role)
+    if not user:
+        # Burn similar hashing time as a real code check.
+        check_password_hash(_DUMMY_HASH, code or "")
+        return False
+    now = time.time()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, code_hash, expires_at, attempts"
+            " FROM password_reset_codes"
+            " WHERE user_id = ? AND used_at IS NULL"
+            " ORDER BY id DESC LIMIT 1", (user["id"],)).fetchone()
+        if not row:
+            check_password_hash(_DUMMY_HASH, code or "")
+            return False
+        if row["expires_at"] < now \
+                or (row["attempts"] or 0) >= RESET_CODE_MAX_ATTEMPTS:
+            conn.execute(
+                "UPDATE password_reset_codes SET used_at = ?"
+                " WHERE id = ?", (now, row["id"]))
+            return False
+        if not check_password_hash(row["code_hash"], code or ""):
+            attempts = (row["attempts"] or 0) + 1
+            conn.execute(
+                "UPDATE password_reset_codes SET attempts = ?,"
+                " used_at = CASE WHEN ? >= ? THEN ? ELSE used_at END"
+                " WHERE id = ?",
+                (attempts, attempts, RESET_CODE_MAX_ATTEMPTS, now,
+                 row["id"]))
+            return False
+        conn.execute(
+            "UPDATE password_reset_codes SET used_at = ?"
+            " WHERE user_id = ? AND used_at IS NULL", (now, user["id"]))
+        conn.execute(
+            "UPDATE users SET password_hash = ?,"
+            " session_version = COALESCE(session_version, 0) + 1"
+            " WHERE id = ? AND deleted_at IS NULL"
+            " AND status = 'approved'",
+            (_hash_password(new_password), user["id"]))
+        _set_setting(conn, "password_overridden:"
+                     + user["username"].lower(), "1")
+        # Seeded Admin: also set the seed-key flag Admin Settings
+        # uses, in case the username later changes there.
+        if user["role"] == "admin":
+            for key, env_username in (
+                    ("primary_admin", PRIMARY_ADMIN_USERNAME),
+                    ("demo_admin", DEMO_ADMIN_USERNAME)):
+                stored = _get_setting(conn, f"seed_username:{key}")
+                if user["username"].lower() in (
+                        env_username.lower(), (stored or "").lower()):
+                    _set_setting(
+                        conn, f"seed_password_overridden:{key}", "1")
+                    break
+    return True
 
 
 def create_student(username, password, display_name, email=None,
@@ -552,7 +726,7 @@ def create_student(username, password, display_name, email=None,
 def list_students(status=None):
     query = ("SELECT username, role, display_name, email,"
              " status, created_at, notification_status, notification_message,"
-            " branch, class_name, contact_number"
+            " branch, class_name, contact_number, session_version"
              " FROM users WHERE role = 'student' AND deleted_at IS NULL")
     params = []
     if status:

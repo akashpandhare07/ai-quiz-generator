@@ -21,6 +21,12 @@ Roles:
 API:
   GET  /api/health          service status (public)
   POST /api/login           {username, password, role} -> session login
+  POST /api/forgot-password {identifier, role} -> email a 6-digit OTP
+                            to the registered email (generic reply,
+                            no account enumeration; admin + student)
+  POST /api/reset-password  {identifier, role, code, new_password}
+                            -> verify OTP (10 min, 5 guesses) and
+                            set the new password; old sessions die
   POST /api/logout          end the session
   GET  /api/me              current logged-in user
   PUT  /api/admin/settings  {current_password, username, email,
@@ -194,7 +200,11 @@ def current_user():
     # using an already-open session.
     fresh = database.get_user(user["username"])
     if (not fresh or fresh.get("status") != "approved"
-            or fresh.get("role") != user.get("role")):
+            or fresh.get("role") != user.get("role")
+            # Password reset/change bumps session_version: sessions
+            # opened with the old password are signed out.
+            or (fresh.get("session_version") or 0)
+            != (user.get("session_version") or 0)):
         session.clear()
         return None
     # Only touch the session when something actually changed, so
@@ -440,6 +450,38 @@ def _validate_student_fields(data, email_required):
             "contact_number": contact_number or None}, None
 
 
+def _send_email(to_address, subject, body):
+    """Send one email via the configured SMTP server.
+
+    Returns "sent", "not_sent_smtp_not_configured" or "failed".
+    Configure with SMTP_HOST, SMTP_PORT (default 587; on Render
+    free hosting use Brevo's 2525 - 587 is blocked there),
+    SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM (defaults to
+    SMTP_USERNAME). Never logs the body (it may contain an OTP).
+    """
+    host = os.environ.get("SMTP_HOST")
+    if not host or not to_address:
+        return "not_sent_smtp_not_configured"
+    try:
+        mail = EmailMessage()
+        mail["Subject"] = subject
+        mail["From"] = (os.environ.get("SMTP_FROM")
+                        or os.environ.get("SMTP_USERNAME", ""))
+        mail["To"] = to_address
+        mail.set_content(body)
+        port = int(os.environ.get("SMTP_PORT", "587"))
+        with smtplib.SMTP(host, port, timeout=15) as smtp:
+            if os.environ.get("SMTP_USE_TLS", "1") != "0":
+                smtp.starttls()
+            if os.environ.get("SMTP_USERNAME"):
+                smtp.login(os.environ["SMTP_USERNAME"],
+                           os.environ.get("SMTP_PASSWORD", ""))
+            smtp.send_message(mail)
+    except Exception:
+        return "failed"
+    return "sent"
+
+
 def send_status_email(student, approved):
     """Email the student about approval/rejection if SMTP is configured.
 
@@ -457,30 +499,121 @@ def send_status_email(student, approved):
             + ("You can now log in on the Student Login panel.\n"
                if approved else
                "Please contact the Admin if you think this is a mistake.\n"))
-    host = os.environ.get("SMTP_HOST")
-    if not host or not student.get("email"):
-        msg = ("Email not sent: SMTP is not configured on the server. "
-               "Please inform the student directly.")
-        return "not_sent_smtp_not_configured", msg
-    try:
-        mail = EmailMessage()
-        mail["Subject"] = subject
-        mail["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USERNAME", "")
-        mail["To"] = student["email"]
-        mail.set_content(body)
-        port = int(os.environ.get("SMTP_PORT", "587"))
-        with smtplib.SMTP(host, port, timeout=15) as smtp:
-            if os.environ.get("SMTP_USE_TLS", "1") != "0":
-                smtp.starttls()
-            if os.environ.get("SMTP_USERNAME"):
-                smtp.login(os.environ["SMTP_USERNAME"],
-                           os.environ.get("SMTP_PASSWORD", ""))
-            smtp.send_message(mail)
-    except Exception:
-        return ("failed",
-                "Email could not be sent (SMTP error). Please inform the "
-                "student directly.")
+    status = _send_email(student.get("email"), subject, body)
+    if status == "not_sent_smtp_not_configured":
+        return status, ("Email not sent: SMTP is not configured on "
+                        "the server. Please inform the student directly.")
+    if status == "failed":
+        return status, ("Email could not be sent (SMTP error). "
+                        "Please inform the student directly.")
     return "sent", f"Email sent to {student['email']}."
+
+
+# ---- Forgot Password (Admin + Student, OTP to registered email) -------
+_FORGOT_GENERIC = (
+    "If an approved account with a registered email matches, a "
+    "6-digit code has been sent to that email. The code is valid "
+    "for 10 minutes. Please also check the spam folder.")
+
+
+def _deliver_reset_code_email(user, code):
+    """Email the OTP in a background thread.
+
+    Background delivery keeps the response time the same whether or
+    not the account exists (no enumeration by timing), and a slow
+    SMTP server never hangs the request. Delivery failures are
+    only logged server-side - telling the requester would reveal
+    that the account exists.
+    """
+    def _send():
+        status = _send_email(
+            user["email"],
+            "AI Quiz Generator: your password reset code",
+            f"Hello {user['display_name'] or user['username']},\n\n"
+            f"Your password reset code is: {code}\n\n"
+            "Enter this code on the Forgot Password screen within "
+            "10 minutes to set a new password. The code can be used "
+            "only once.\n\n"
+            "If you did not request this, ignore this email - your "
+            "password has not been changed. Never share this code "
+            "with anyone.\n")
+        if status != "sent":
+            print(f"WARNING: password reset email not delivered "
+                  f"({status}). Check SMTP_* settings.")
+    threading.Thread(target=_send, daemon=True).start()
+
+
+@app.post("/api/forgot-password")
+def forgot_password():
+    data = request.get_json(silent=True) or {}
+    identifier = (data.get("identifier") or data.get("username")
+                  or data.get("email") or "").strip()[:160]
+    role = (data.get("role") or "").strip().lower()
+    if not identifier:
+        return jsonify({"error": "Please enter your username / PRN "
+                        "or registered email."}), 400
+    # Rate limits key on the typed identifier + IP and apply whether
+    # or not the account exists: max 5 codes/hour per identifier,
+    # 20/hour per IP (email-bombing / probing protection).
+    id_key = f"forgot:{_client_ip()}:{identifier.lower()}"
+    ip_key = f"forgot-ip:{_client_ip()}"
+    if _rate_limited(id_key, 5, 3600) or _rate_limited(ip_key, 20, 3600):
+        return jsonify({"error": "Too many password reset requests. "
+                        "Please wait some time and try again."}), 429
+    _rate_hit(id_key)
+    _rate_hit(ip_key)
+    user = database.find_password_reset_user(
+        identifier, role if role in ("admin", "student") else None)
+    if user:
+        code = f"{secrets.randbelow(900000) + 100000:06d}"
+        database.create_password_reset_code(user["id"], code)
+        _deliver_reset_code_email(user, code)
+    # Identical reply for existing / non-existing / no-email /
+    # pending / wrong-panel accounts: no account enumeration.
+    return jsonify({"message": _FORGOT_GENERIC})
+
+
+@app.post("/api/reset-password")
+def reset_password():
+    data = request.get_json(silent=True) or {}
+    identifier = (data.get("identifier") or data.get("username")
+                  or data.get("email") or "").strip()[:160]
+    role = (data.get("role") or "").strip().lower()
+    code = re.sub(r"\D", "", str(data.get("code") or ""))[:6]
+    new_password = data.get("new_password") or data.get("password") or ""
+    confirm = data.get("confirm_password")
+    if not identifier:
+        return jsonify({"error": "Please enter your username / PRN "
+                        "or registered email."}), 400
+    if len(code) != 6:
+        return jsonify({"error": "Please enter the 6-digit code "
+                        "sent to your registered email."}), 400
+    if len(new_password) < 8:
+        return jsonify({"error": "New password must be at least "
+                        "8 characters."}), 400
+    if confirm is not None and confirm != new_password:
+        return jsonify({"error": "New password and confirm password "
+                        "do not match."}), 400
+    rate_key = f"reset:{_client_ip()}:{identifier.lower()}"
+    if _rate_limited(rate_key, 10, 600):
+        return jsonify({"error": "Too many incorrect code attempts. "
+                        "Please wait 10 minutes and request a new "
+                        "code."}), 429
+    ok = database.reset_password_with_code(
+        identifier, role if role in ("admin", "student") else None,
+        code, new_password)
+    if not ok:
+        _rate_hit(rate_key)
+        # Same message for wrong / expired / used code and for a
+        # non-matching account.
+        return jsonify({"error": "The code is invalid or has "
+                        "expired. Please request a new code and try "
+                        "again."}), 400
+    _rate_clear(rate_key)
+    session.clear()
+    return jsonify({
+        "message": "Password changed successfully. Please log in "
+                   "with your new password."})
 
 
 @app.post("/api/signup")
