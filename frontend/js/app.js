@@ -8,6 +8,10 @@ const API = location.protocol.startsWith("http")
 const $ = (id) => document.getElementById(id);
 let difficulty = "medium", quiz = null, current = 0, answers = [];
 let timerId = null, secondsLeft = 0, startedAt = 0, lastResult = null;
+let currentUser = null, loginRole = "admin", pendingQuiz = null;
+let quizSettings = { timer_per_question: 0, proctored: true };
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 // ---- Proctored mode -------------------------------------------------------
 // Live camera/microphone preview only: nothing is recorded or uploaded.
@@ -15,6 +19,10 @@ const MAX_WARNINGS = 3;
 const proctor = {
   enabled: false, active: false, warnings: 0, away: false,
   stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
+  detectTimer: null, detecting: false, faceDetector: null, cocoModel: null,
+  tracker: window.ProctorDetection
+    ? new window.ProctorDetection.IssueTracker({ requiredStreak: 2, cooldownMs: 15000 })
+    : null,
 };
 
 function updateProctorUI() {
@@ -76,6 +84,7 @@ async function startCameraMic() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     $("cameraStatus").textContent = "Camera: not available in this browser";
     $("micStatus").textContent = "Microphone: not available in this browser";
+    $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
     addWarning("Camera and microphone are not available");
     return;
   }
@@ -84,6 +93,7 @@ async function startCameraMic() {
   } catch {
     $("cameraStatus").textContent = "Camera: access denied / off";
     $("micStatus").textContent = "Microphone: access denied / off";
+    $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
     addWarning("Camera/microphone access was denied or the devices are off");
     return;
   }
@@ -107,6 +117,8 @@ async function startCameraMic() {
     aTrack.onunmute = () => { $("micStatus").textContent = "Microphone: On"; };
     startMicLevel(proctor.stream);
   }
+  if (vTrack) setupDetection();
+  else $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
 }
 function startMicLevel(stream) {
   try {
@@ -125,7 +137,85 @@ function startMicLevel(stream) {
     }, 120);
   } catch { /* level meter is optional */ }
 }
+// ---- AI camera detection: second person / mobile phone / no face --------
+// Runs entirely in the browser on the live preview: FaceDetector API
+// (built into Chrome) for faces, COCO-SSD (TensorFlow.js, loaded lazily)
+// for person/mobile-phone objects. Nothing is recorded or uploaded.
+// If neither detector is available (offline / unsupported browser), the
+// quiz continues with camera preview only and the status line says so.
+function loadScript(src, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    const timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+    s.src = src;
+    s.onload = () => { clearTimeout(timer); resolve(); };
+    s.onerror = () => { clearTimeout(timer); reject(new Error("load failed")); };
+    document.head.appendChild(s);
+  });
+}
+async function setupDetection() {
+  const status = (t) => { $("detectionStatus").textContent = t; };
+  status("AI proctoring: starting detection...");
+  if ("FaceDetector" in window) {
+    try { proctor.faceDetector = new window.FaceDetector({ fastMode: true }); }
+    catch { proctor.faceDetector = null; }
+  }
+  if (!window.cocoSsd) {
+    try {
+      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js");
+      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
+    } catch { /* offline or blocked: face detection may still work */ }
+  }
+  if (window.cocoSsd && !proctor.cocoModel) {
+    try { proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" }); }
+    catch { proctor.cocoModel = null; }
+  }
+  if (!proctor.active) return;
+  if (!proctor.faceDetector && !proctor.cocoModel) {
+    status("AI proctoring: detection not available in this browser (camera preview only)");
+    return;
+  }
+  status("AI proctoring: watching for second person, mobile phone and no face");
+  clearInterval(proctor.detectTimer);
+  proctor.detectTimer = setInterval(runDetection, 2500);
+  runDetection();
+}
+async function runDetection() {
+  if (!proctor.active || proctor.detecting || !window.ProctorDetection) return;
+  const video = $("cameraPreview");
+  if (!video.srcObject || video.readyState < 2) return;
+  proctor.detecting = true;
+  try {
+    let faceCount = null, personCount = null, phoneDetected = false;
+    if (proctor.faceDetector) {
+      try { faceCount = (await proctor.faceDetector.detect(video)).length; }
+      catch { faceCount = null; }
+    }
+    if (proctor.cocoModel) {
+      try {
+        const preds = await proctor.cocoModel.detect(video);
+        personCount = preds.filter((p) => p.class === "person" && p.score > 0.6).length;
+        phoneDetected = preds.some((p) => p.class === "cell phone" && p.score > 0.6);
+      } catch { personCount = null; }
+    }
+    if (!proctor.active) return;
+    const issue = window.ProctorDetection.evaluateFrame({ faceCount, personCount, phoneDetected });
+    $("detectionStatus").textContent = issue
+      ? `AI proctoring: ${issue.reason}`
+      : "AI proctoring: face detected, no phone or second person";
+    const warn = proctor.tracker && proctor.tracker.observe(issue);
+    if (warn) addWarning(warn.reason);
+  } finally {
+    proctor.detecting = false;
+  }
+}
+function stopDetection() {
+  clearInterval(proctor.detectTimer); proctor.detectTimer = null;
+  proctor.detecting = false;
+  if (proctor.tracker) proctor.tracker.reset();
+}
 function stopCameraMic() {
+  stopDetection();
   clearInterval(proctor.micTimer); proctor.micTimer = null;
   if (proctor.audioCtx) { proctor.audioCtx.close().catch(() => {}); proctor.audioCtx = null; }
   if (proctor.stream) {
@@ -136,7 +226,7 @@ function stopCameraMic() {
   $("micLevelBar").style.width = "0";
 }
 async function startProctor() {
-  proctor.enabled = $("proctored").value === "1";
+  proctor.enabled = !!quizSettings.proctored;
   proctor.warnings = 0; proctor.away = false; proctor.autoSubmitted = false;
   $("proctorWarning").classList.add("hidden");
   $("proctorBar").classList.toggle("hidden", !proctor.enabled);
@@ -146,6 +236,7 @@ async function startProctor() {
   updateProctorUI();
   $("cameraStatus").textContent = "Camera: starting...";
   $("micStatus").textContent = "Microphone: starting...";
+  $("detectionStatus").textContent = "AI proctoring: starting detection...";
   try {
     await document.documentElement.requestFullscreen();
   } catch {
@@ -165,7 +256,8 @@ function stopProctor() {
 
 async function api(path, options = {}) {
   const res = await fetch(API + path, {
-    headers: { "Content-Type": "application/json" }, ...options,
+    headers: { "Content-Type": "application/json" },
+    credentials: "include", ...options,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Server error. Please try again.");
@@ -181,11 +273,182 @@ async function checkHealth() {
   try {
     await api("/api/health");
     $("statusDot").className = "dot ok"; $("statusText").textContent = "Server connected";
-    loadHistory();
   } catch {
     $("statusDot").className = "dot bad";
     $("statusText").textContent = "Server not running";
   }
+}
+
+// ---- Login panels (Admin / Student) --------------------------------------
+function setLoginRole(role) {
+  loginRole = role;
+  document.querySelectorAll("#loginTabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.role === role));
+  const isAdmin = role === "admin";
+  $("loginTitle").textContent = isAdmin ? "Admin Login" : "Student Login";
+  $("loginSubtitle").textContent = isAdmin
+    ? "Admins add notes, generate quizzes, and share the quiz access code with students."
+    : "Students attempt quizzes published by the Admin, using the access code given by the Admin.";
+  $("loginBtn").textContent = isAdmin ? "Login as Admin" : "Login as Student";
+  $("fillDemoBtn").textContent = isAdmin ? "Fill Demo Admin Login" : "Fill Demo Student Login";
+  $("loginError").classList.add("hidden");
+}
+$("loginTabs").onclick = (e) => {
+  if (e.target.tagName === "BUTTON") setLoginRole(e.target.dataset.role);
+};
+$("fillDemoBtn").onclick = () => {
+  $("username").value = loginRole;
+  $("password").value = loginRole === "admin" ? "admin123" : "student123";
+};
+$("loginForm").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const { user } = await api("/api/login", { method: "POST", body: JSON.stringify({
+      username: $("username").value.trim(), password: $("password").value, role: loginRole,
+    })});
+    currentUser = user;
+    $("password").value = "";
+    showDashboard();
+  } catch (err) {
+    $("loginError").textContent = err.message;
+    $("loginError").classList.remove("hidden");
+  }
+};
+$("logoutBtn").onclick = async () => {
+  clearInterval(timerId); stopProctor();
+  try { await api("/api/logout", { method: "POST", body: "{}" }); } catch { /* still log out locally */ }
+  currentUser = null; quiz = null; lastResult = null;
+  showLogin();
+};
+function showLogin() {
+  pendingQuiz = null;
+  ["inputSection", "studentSection", "codeSection", "adminQuizzesSection", "quizSection",
+   "resultSection", "historySection"].forEach((id) => $(id).classList.add("hidden"));
+  $("loginSection").classList.remove("hidden");
+  $("userBadge").classList.add("hidden");
+  $("logoutBtn").classList.add("hidden");
+  setStep(0);
+}
+function showDashboard() {
+  pendingQuiz = null;
+  $("loginSection").classList.add("hidden");
+  $("codeSection").classList.add("hidden");
+  $("quizSection").classList.add("hidden");
+  $("resultSection").classList.add("hidden");
+  const isAdmin = currentUser.role === "admin";
+  $("inputSection").classList.toggle("hidden", !isAdmin);
+  $("adminQuizzesSection").classList.toggle("hidden", !isAdmin);
+  $("studentSection").classList.toggle("hidden", isAdmin);
+  $("userBadge").innerHTML =
+    `${esc(currentUser.display_name || currentUser.username)} <span class="role-pill">${esc(currentUser.role)}</span>`;
+  $("userBadge").classList.remove("hidden");
+  $("logoutBtn").classList.remove("hidden");
+  setStep(1);
+  loadQuizLists();
+  loadHistory();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+async function loadQuizLists() {
+  if (!currentUser) return;
+  try {
+    const { quizzes } = await api("/api/quizzes");
+    const meta = (q) =>
+      `${esc(q.difficulty)} &middot; ${q.question_count} questions &middot; ` +
+      `${q.timer_per_question ? q.timer_per_question + " sec/question" : "No timer"} &middot; ` +
+      `Proctored: ${q.proctored ? "On" : "Off"}<br>Published ${new Date(q.created_at).toLocaleString()}`;
+    if (currentUser.role === "admin") {
+      // Only the Admin sees each quiz's access code, to share with students.
+      $("adminQuizList").innerHTML = quizzes.length ? quizzes.map((q) =>
+        `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
+         <div class="quiz-meta">${meta(q)}<br>Quiz Access Code:
+         <span class="access-code">${esc(q.access_code || "-")}</span></div></div>
+         <div class="quiz-actions"><span class="role-pill">Live for students</span>
+         <button class="btn secondary" type="button" data-copy-code="${esc(q.access_code || "")}">Copy Code</button></div></div>`).join("")
+        : `<p class="muted">No quizzes published yet. Add notes above and generate your first quiz.</p>`;
+      bindCopyButtons();
+    } else {
+      $("quizList").innerHTML = quizzes.length ? quizzes.map((q) =>
+        `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
+         <div class="quiz-meta">${meta(q)}<br>Access code required &mdash; given by your Admin</div></div>
+         <button class="btn primary" type="button" data-start-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">Start Quiz</button></div>`).join("")
+        : `<p class="muted">No quizzes are available yet. Please ask your Admin to publish a quiz.</p>`;
+      document.querySelectorAll("[data-start-quiz]").forEach((btn) => {
+        btn.onclick = () => showCodeEntry(btn.dataset.startQuiz, btn.dataset.quizTitle);
+      });
+    }
+  } catch (e) { showError(e.message); }
+}
+$("refreshQuizzesBtn").onclick = loadQuizLists;
+$("refreshAdminQuizzesBtn").onclick = loadQuizLists;
+async function copyText(text, btn) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta);
+    ta.select(); document.execCommand("copy"); ta.remove();
+  }
+  if (btn) { const old = btn.textContent; btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = old; }, 1500); }
+}
+function bindCopyButtons() {
+  document.querySelectorAll("[data-copy-code]").forEach((btn) => {
+    btn.onclick = () => copyText(btn.dataset.copyCode, btn);
+  });
+}
+// Student must enter the Admin's access code before the quiz can start.
+function showCodeEntry(quizId, title) {
+  pendingQuiz = { quiz_id: quizId, title };
+  $("codeQuizTitle").textContent = title || "Quiz";
+  $("accessCode").value = "";
+  $("codeError").classList.add("hidden");
+  $("studentSection").classList.add("hidden");
+  $("historySection").classList.add("hidden");
+  $("codeSection").classList.remove("hidden");
+  setStep(1);
+  $("accessCode").focus();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+$("cancelCodeBtn").onclick = () => showDashboard();
+$("codeForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!pendingQuiz) return;
+  const code = $("accessCode").value.trim();
+  if (!code) {
+    $("codeError").textContent = "Please enter the quiz access code given by your Admin.";
+    $("codeError").classList.remove("hidden");
+    return;
+  }
+  $("startWithCodeBtn").disabled = true;
+  try {
+    quiz = await api(`/api/quizzes/${encodeURIComponent(pendingQuiz.quiz_id)}/start`, {
+      method: "POST", body: JSON.stringify({ access_code: code }),
+    });
+    pendingQuiz = null;
+    quizSettings = { timer_per_question: quiz.timer_per_question, proctored: quiz.proctored };
+    answers = Array(quiz.questions.length).fill(null);
+    current = 0; startedAt = Date.now(); submitting = false;
+    $("codeSection").classList.add("hidden");
+    $("studentSection").classList.add("hidden");
+    $("resultSection").classList.add("hidden");
+    $("historySection").classList.add("hidden");
+    $("quizSection").classList.remove("hidden");
+    $("quizTitle").textContent = quiz.title || `Quiz (${quiz.difficulty})`;
+    setStep(2); startTimer(); renderQuestion(); startProctor();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (err) {
+    // Wrong code: stay on the code screen, quiz does not start.
+    $("codeError").textContent = err.message;
+    $("codeError").classList.remove("hidden");
+    $("accessCode").select();
+  } finally {
+    $("startWithCodeBtn").disabled = false;
+  }
+};
+async function restoreSession() {
+  try {
+    const { user } = await api("/api/me");
+    if (user) { currentUser = user; setLoginRole(user.role); showDashboard(); return; }
+  } catch { /* not logged in */ }
+  showLogin();
 }
 
 $("themeBtn").onclick = () => {
@@ -231,23 +494,33 @@ $("analyzeBtn").onclick = async () => {
 
 $("generateBtn").onclick = async () => {
   try {
-    quiz = await api("/api/generate", { method: "POST", body: JSON.stringify({
-      notes: $("notes").value, difficulty,
+    const published = await api("/api/generate", { method: "POST", body: JSON.stringify({
+      notes: $("notes").value, title: $("quizTitleInput").value.trim(), difficulty,
       count: Number($("count").value), shuffle: $("shuffle").value === "1",
+      timer_per_question: Number($("timer").value),
+      proctored: $("proctored").value === "1",
     })});
-    answers = Array(quiz.questions.length).fill(null);
-    current = 0; startedAt = Date.now(); submitting = false; showError("");
-    $("inputSection").classList.add("hidden");
-    $("resultSection").classList.add("hidden");
-    $("quizSection").classList.remove("hidden");
-    $("quizTitle").textContent = `Quiz (${quiz.difficulty})`;
-    setStep(1); startTimer(); renderQuestion(); startProctor();
-  } catch (e) { showError(e.message); }
+    showError("");
+    $("publishedMsg").innerHTML =
+      `Quiz published successfully: <b>${esc(published.title)}</b> ` +
+      `(${published.question_count} questions, ${esc(published.difficulty)}).<br>` +
+      `Quiz Access Code (only you can see this):<br>` +
+      `<span class="access-code">${esc(published.access_code)}</span> ` +
+      `<button class="btn secondary" type="button" data-copy-code="${esc(published.access_code)}">Copy Code</button><br>` +
+      `Give this code to your students. After logging in, they must enter it to start the quiz.`;
+    $("publishedMsg").classList.remove("hidden");
+    bindCopyButtons();
+    loadQuizLists();
+    $("publishedMsg").scrollIntoView({ behavior: "smooth", block: "center" });
+  } catch (e) {
+    $("publishedMsg").classList.add("hidden");
+    showError(e.message);
+  }
 };
 
 function startTimer() {
   clearInterval(timerId);
-  const per = Number($("timer").value);
+  const per = Number(quizSettings.timer_per_question || 0);
   $("timerDisplay").classList.toggle("hidden", !per);
   if (!per) return;
   secondsLeft = per * quiz.questions.length;
@@ -305,7 +578,7 @@ async function submitQuiz() {
     })});
     $("quizSection").classList.add("hidden");
     $("resultSection").classList.remove("hidden");
-    setStep(2);
+    setStep(3);
     window.scrollTo({ top: 0, behavior: "smooth" });
     $("scorePercent").textContent = `${lastResult.percentage}%`;
     $("scoreGrade").textContent = `Grade ${lastResult.grade}`;
@@ -326,11 +599,7 @@ function goHome() {
   clearInterval(timerId);
   stopProctor();
   quiz = null; answers = []; current = 0; lastResult = null;
-  $("resultSection").classList.add("hidden");
-  $("quizSection").classList.add("hidden");
-  $("inputSection").classList.remove("hidden");
-  showError(""); setStep(0);
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  if (currentUser) showDashboard(); else showLogin();
 }
 $("retryBtn").onclick = goHome;
 $("homeBtnTop").onclick = goHome;
@@ -347,13 +616,20 @@ $("downloadBtn").onclick = () => {
 };
 
 async function loadHistory() {
+  if (!currentUser) return;
   try {
     const { attempts } = await api("/api/history");
-    if (!attempts.length) return;
+    if (!attempts.length) { $("historySection").classList.add("hidden"); return; }
+    const isAdmin = currentUser.role === "admin";
+    $("historySection").querySelector("h2").textContent =
+      isAdmin ? "Student Attempts" : "My Recent Attempts";
     $("historySection").classList.remove("hidden");
-    $("history").innerHTML = `<table><tr><th>Date</th><th>Score</th><th>Correct</th><th>Time</th></tr>` +
-      attempts.map((a) => `<tr><td>${new Date(a.created_at).toLocaleString()}</td>
-        <td>${a.score}%</td><td>${a.correct}/${a.total}</td><td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table>";
+    $("history").innerHTML =
+      `<table><tr><th>Date</th>${isAdmin ? "<th>Student</th>" : ""}<th>Score</th><th>Correct</th><th>Time</th></tr>` +
+      attempts.map((a) => `<tr><td>${new Date(a.created_at).toLocaleString()}</td>` +
+        `${isAdmin ? `<td>${esc(a.student || "-")}</td>` : ""}` +
+        `<td>${a.score}%</td><td>${a.correct}/${a.total}</td><td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table>";
   } catch { /* history is optional */ }
 }
 checkHealth();
+restoreSession();
