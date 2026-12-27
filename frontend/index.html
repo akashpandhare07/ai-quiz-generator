@@ -58,6 +58,8 @@
       <input id="signupUsername" class="text-input" type="text" placeholder="Enter your PRN / user ID" required>
       <label class="field-label" for="signupEmail">Email</label>
       <input id="signupEmail" class="text-input" type="email" autocomplete="email" placeholder="Enter your email" required>
+      <label class="field-label" for="signupContact">Contact Number</label>
+      <input id="signupContact" class="text-input" type="tel" autocomplete="tel" placeholder="Enter your contact number">
       <label class="field-label" for="signupBranch">Branch</label>
       <input id="signupBranch" class="text-input" type="text" list="branchOptions" placeholder="e.g. CSE" required>
       <label class="field-label" for="signupClass">Class</label>
@@ -215,6 +217,25 @@
     <h3>Account Requests (Pending Approval)</h3>
     <p id="adminStudentsMsg" class="success hidden"></p>
     <div id="pendingRequests"></div>
+    <h3 id="allStudentsHeading">All Students (Approved)</h3>
+    <div id="studentList"></div>
+    <form id="editStudentForm" class="hidden" autocomplete="off">
+      <h3>Edit Student Information</h3>
+      <p class="muted">User ID (PRN): <b id="editStudentUsername"></b></p>
+      <label class="field-label" for="editStudentName">Student Full Name</label>
+      <input id="editStudentName" class="text-input" type="text" required>
+      <label class="field-label" for="editStudentEmail">Email</label>
+      <input id="editStudentEmail" class="text-input" type="email" placeholder="student@example.com">
+      <label class="field-label" for="editStudentContact">Contact Number</label>
+      <input id="editStudentContact" class="text-input" type="tel" placeholder="e.g. 9876543210">
+      <label class="field-label" for="editStudentBranch">Branch</label>
+      <input id="editStudentBranch" class="text-input" type="text" list="branchOptions" required>
+      <label class="field-label" for="editStudentClass">Class</label>
+      <input id="editStudentClass" class="text-input" type="text" list="classOptions" required>
+      <p id="editStudentError" class="error hidden"></p>
+      <button class="btn primary big" type="submit">Save Student Information</button>
+      <button id="cancelEditStudentBtn" class="btn secondary big" type="button">Cancel</button>
+    </form>
     <h3>Create New Student</h3>
     <form id="createStudentForm" autocomplete="off">
       <label class="field-label" for="newStudentName">Student Full Name</label>
@@ -223,17 +244,17 @@
       <input id="newStudentUsername" class="text-input" type="text" placeholder="e.g. 2125UCEM2050" required>
       <label class="field-label" for="newStudentEmail">Email (optional)</label>
       <input id="newStudentEmail" class="text-input" type="email" placeholder="student@example.com">
+      <label class="field-label" for="newStudentContact">Contact Number (optional)</label>
+      <input id="newStudentContact" class="text-input" type="tel" placeholder="e.g. 9876543210">
       <label class="field-label" for="newStudentBranch">Branch</label>
       <input id="newStudentBranch" class="text-input" type="text" list="branchOptions" placeholder="e.g. CSE" required>
       <label class="field-label" for="newStudentClass">Class</label>
       <input id="newStudentClass" class="text-input" type="text" list="classOptions" placeholder="e.g. TE" required>
       <label class="field-label" for="newStudentPassword">Password</label>
-      <input id="newStudentPassword" class="text-input" type="text" placeholder="Set a password (at least 6 characters)" required>
+      <input id="newStudentPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Set a password (at least 6 characters)" required>
       <p id="createStudentError" class="error hidden"></p>
       <button class="btn primary big" type="submit">Create Student Account</button>
     </form>
-    <h3>All Students</h3>
-    <div id="studentList"></div>
   </section>
 
   <section id="quizSection" class="card hidden">
@@ -310,6 +331,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=16"></script>
+<script src="/js/app.js?v=19"></script>
 </body>
 </html>
