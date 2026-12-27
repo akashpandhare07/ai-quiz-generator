@@ -1217,7 +1217,7 @@ $("analyzeBtn").onclick = async () => {
       <div><b>${a.word_count}</b>Words</div><div><b>${a.sentence_count}</b>Sentences</div>
       <div><b>${a.concept_count}</b>Key Concepts</div><div><b>${a.reading_time_minutes} min</b>Reading Time</div></div>
       <p><strong>Key concepts:</strong></p>` +
-      a.key_concepts.map((c) => `<span class="chip">${c.concept} (${c.frequency})</span>`).join("");
+      a.key_concepts.map((c) => `<span class="chip">${esc(c.concept)} (${esc(c.frequency)})</span>`).join("");
     $("analysis").classList.remove("hidden"); showError("");
   } catch (e) { showError(e.message); }
 };
@@ -1506,9 +1506,9 @@ async function submitQuiz() {
       (wasProctored ? `<br>Proctoring warnings: <b>${warnings} / ${MAX_WARNINGS}</b>` : "") +
       (autoSubmitted ? `<br><b>Auto-submitted: maximum proctoring warnings reached.</b>` : "");
     $("review").innerHTML = lastResult.review.map((r, i) =>
-      `<div class="review-item ${r.status}"><p><b>Q${i + 1}.</b> ${r.question}</p>
-       <p>Your answer: <b>${r.selected || "Not attempted"}</b></p>
-       <p>Correct answer: <b>${r.correct_answer}</b></p></div>`).join("");
+      `<div class="review-item ${esc(r.status)}"><p><b>Q${i + 1}.</b> ${esc(r.question)}</p>
+       <p>Your answer: <b>${esc(r.selected || "Not attempted")}</b></p>
+       <p>Correct answer: <b>${esc(r.correct_answer)}</b></p></div>`).join("");
     await loadHistory();
     await loadQuizLists();
   } catch (e) {
