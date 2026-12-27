@@ -2462,22 +2462,35 @@ $("downloadBtn").onclick = () => {
 
 function attemptsTable(attempts, isAdmin, showReschedule = isAdmin) {
   if (!attempts.length) return `<p class="muted">No quiz attempts yet.</p>`;
+  const fmtDateTime = (value) => {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? "-" : d.toLocaleString();
+  };
   return `<div class="table-wrap"><table><tr>${isAdmin ? "<th>Student</th>" : ""}<th>Quiz</th>` +
-    `<th>Date Submitted</th><th>Marks</th><th>Score</th><th>Warnings</th><th>Time Taken</th>` +
+    `<th>Started At</th><th>Submitted At</th><th>Marks</th><th>Score</th><th>Warnings</th><th>Time Taken</th>` +
     `${showReschedule ? "<th>Action</th>" : ""}</tr>` +
-    attempts.map((a) =>
-      `<tr>${isAdmin ? `<td>${esc(a.student_name || a.student || "-")}` +
+    attempts.map((a) => {
+      const submittedAt = a.submitted_at || a.created_at;
+      // Existing attempts have no stored start time; derive it from the
+      // submitted time minus time taken, so no database change is needed.
+      const startedAt = a.started_at || (submittedAt
+        ? new Date(new Date(submittedAt).getTime() -
+            Math.max(0, Number(a.time_taken_seconds) || 0) * 1000).toISOString()
+        : null);
+      return `<tr>${isAdmin ? `<td>${esc(a.student_name || a.student || "-")}` +
         `${a.student_name && a.student ? `<br><small class="muted">${esc(a.student)}</small>` : ""}</td>` : ""}` +
       `<td>${esc(a.quiz_title || "Quiz")}` +
       `${a.reset_at ? "<br><small>Reset by Admin (retake allowed)</small>" : ""}</td>` +
-      `<td>${new Date(a.submitted_at || a.created_at).toLocaleString()}</td>` +
+      `<td>${fmtDateTime(startedAt)}</td>` +
+      `<td>${fmtDateTime(submittedAt)}</td>` +
       `<td><b>${a.marks ?? a.correct} / ${a.max_marks ?? a.total}</b></td>` +
       `<td>${a.score}%</td>` +
       `<td>${a.warnings || 0} / ${MAX_WARNINGS}${a.auto_submitted ? "<br><small>Auto-submitted</small>" : ""}</td>` +
       `<td>${a.time_taken_seconds}s</td>` +
       `${showReschedule && a.quiz_id && a.student && !a.reset_at
         ? `<td><button class="btn secondary" type="button" data-reschedule-quiz="${esc(a.quiz_id)}" data-quiz-title="${esc(a.quiz_title || "Quiz")}" data-reschedule-student="${esc(a.student)}">Reschedule</button></td>`
-        : showReschedule ? "<td>-</td>" : ""}</tr>`).join("") + "</table></div>";
+        : showReschedule ? "<td>-</td>" : ""}</tr>`;
+    }).join("") + "</table></div>";
 }
 async function loadHistory() {
   if (!currentUser) return;
