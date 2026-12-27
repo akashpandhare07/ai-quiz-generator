@@ -16,6 +16,32 @@ const LOUD_THRESHOLD = 0.08;
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+
+// ---- Show/hide password eye toggle (all password fields) ----------------
+const EYE_OPEN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_CLOSED = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 5.1A9.8 9.8 0 0 1 12 5c6.5 0 10 7 10 7a17.6 17.6 0 0 1-2.9 3.7M6.6 6.9C3.8 8.8 2 12 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.1-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+document.querySelectorAll('input[type="password"]').forEach((input) => {
+  const wrap = document.createElement("div");
+  wrap.className = "password-wrap";
+  input.parentNode.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "password-eye";
+  btn.innerHTML = EYE_OPEN;
+  btn.setAttribute("aria-label", "Show password");
+  btn.title = "Show password";
+  btn.onclick = () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.innerHTML = show ? EYE_CLOSED : EYE_OPEN;
+    btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    btn.title = show ? "Hide password" : "Show password";
+    input.focus();
+  };
+  wrap.appendChild(btn);
+});
+
 // ---- Proctored mode -------------------------------------------------------
 // Live camera/microphone preview in the browser. There is no continuous
 // recording: ONE camera snapshot is captured and sent to the Admin as
@@ -408,6 +434,7 @@ $("signupForm").onsubmit = async (e) => {
       name: $("signupName").value.trim(),
       username: $("signupUsername").value.trim(),
       email: $("signupEmail").value.trim(),
+      contact_number: $("signupContact").value.trim(),
       branch: $("signupBranch").value.trim(),
       class_name: $("signupClass").value.trim(),
       password: $("signupPassword").value,
@@ -596,7 +623,7 @@ async function loadAdminStudents() {
     $("pendingRequests").innerHTML = pending_requests.length
       ? pending_requests.map((st) =>
         `<div class="quiz-item"><div><h3>${esc(st.display_name)}</h3>
-         <div class="quiz-meta">User ID: ${esc(st.username)}<br>Email: ${esc(st.email || "-")}<br>Branch / Class: ${esc(st.branch || "-")} / ${esc(st.class_name || "-")}` +
+         <div class="quiz-meta">User ID: ${esc(st.username)}<br>Email: ${esc(st.email || "-")}<br>Contact: ${esc(st.contact_number || "-")}<br>Branch / Class: ${esc(st.branch || "-")} / ${esc(st.class_name || "-")}` +
         `${st.created_at ? "<br>Requested " + new Date(st.created_at).toLocaleString() : ""}</div></div>
          <div class="quiz-actions">
          <button class="btn primary" type="button" data-approve="${esc(st.username)}">Approve</button>
@@ -607,17 +634,28 @@ async function loadAdminStudents() {
       { b.onclick = () => decideSignup(b.dataset.approve, "approve"); });
     document.querySelectorAll("[data-reject]").forEach((b) =>
       { b.onclick = () => decideSignup(b.dataset.reject, "reject"); });
-    $("studentList").innerHTML = students.length
-      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID (PRN)</th><th>Email</th><th>Branch</th><th>Class</th><th>Status</th><th>Actions</th></tr>` +
-        students.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td>${esc(st.username)}</td>` +
-          `<td>${esc(st.email || "-")}</td><td>${esc(st.branch || "-")}</td><td>${esc(st.class_name || "-")}</td><td>${esc(st.status)}</td>` +
+    // Approved accounts only: pending requests are shown above and
+    // rejected accounts cannot log in, so neither belongs in this list.
+    window._adminStudentsById = Object.fromEntries(
+      students.map((st) => [st.username, st]));
+    const approvedStudents = students.filter(
+      (st) => (st.status || "approved") === "approved");
+    $("allStudentsHeading").textContent =
+      `All Students (Approved) — ${approvedStudents.length}`;
+    $("studentList").innerHTML = approvedStudents.length
+      ? `<div class="table-wrap"><table><tr><th>Student</th><th>User ID (PRN)</th><th>Email</th><th>Contact Number</th><th>Branch</th><th>Class</th><th>Status</th><th>Actions</th></tr>` +
+        approvedStudents.map((st) => `<tr><td>${esc(st.display_name || "-")}</td><td>${esc(st.username)}</td>` +
+          `<td>${esc(st.email || "-")}</td><td>${esc(st.contact_number || "-")}</td><td>${esc(st.branch || "-")}</td><td>${esc(st.class_name || "-")}</td><td>${esc(st.status)}</td>` +
           `<td><div class="student-actions">` +
           `<button class="btn secondary" type="button" data-student-info="${esc(st.username)}">View</button>` +
+          `<button class="btn secondary" type="button" data-edit-student="${esc(st.username)}">Edit</button>` +
           `<button class="btn danger" type="button" data-remove-student="${esc(st.username)}" data-student-name="${esc(st.display_name || st.username)}">Remove</button>` +
           `</div></td></tr>`).join("") + "</table></div>"
-      : `<p class="muted">No student accounts yet.</p>`;
+      : `<p class="muted">No approved student accounts yet.</p>`;
     document.querySelectorAll("[data-student-info]").forEach((b) =>
       { b.onclick = () => showStudentDetail(b.dataset.studentInfo); });
+    document.querySelectorAll("[data-edit-student]").forEach((b) =>
+      { b.onclick = () => showEditStudent(b.dataset.editStudent); });
     bindRemoveStudentButtons();
   } catch (e) { showError(e.message); }
 }
@@ -661,9 +699,51 @@ async function decideSignup(username, action) {
       { method: "POST", body: "{}" });
     $("adminStudentsMsg").textContent = res.message;
     $("adminStudentsMsg").classList.remove("hidden");
-    loadAdminStudents();
+    await loadAdminStudents();
   } catch (e) { alert(e.message); }
 }
+let editingStudentUsername = null;
+function showEditStudent(username) {
+  const st = (window._adminStudentsById || {})[username];
+  if (!st) return;
+  editingStudentUsername = st.username;
+  $("editStudentUsername").textContent = st.username;
+  $("editStudentName").value = st.display_name || "";
+  $("editStudentEmail").value = st.email || "";
+  $("editStudentContact").value = st.contact_number || "";
+  $("editStudentBranch").value = st.branch || "";
+  $("editStudentClass").value = st.class_name || "";
+  $("editStudentError").classList.add("hidden");
+  $("editStudentForm").classList.remove("hidden");
+  $("editStudentForm").scrollIntoView({ behavior: "smooth" });
+}
+$("cancelEditStudentBtn").onclick = () => {
+  editingStudentUsername = null;
+  $("editStudentForm").classList.add("hidden");
+};
+$("editStudentForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!editingStudentUsername) return;
+  $("editStudentError").classList.add("hidden");
+  try {
+    const res = await api(
+      `/api/admin/students/${encodeURIComponent(editingStudentUsername)}`,
+      { method: "PUT", body: JSON.stringify({
+        name: $("editStudentName").value.trim(),
+        email: $("editStudentEmail").value.trim(),
+        contact_number: $("editStudentContact").value.trim(),
+        branch: $("editStudentBranch").value.trim(),
+        class_name: $("editStudentClass").value.trim(),
+      })});
+    editingStudentUsername = null;
+    $("editStudentForm").classList.add("hidden");
+    showAdminStudentsMsg(res.message);
+    await loadAdminStudents();
+  } catch (err) {
+    $("editStudentError").textContent = err.message;
+    $("editStudentError").classList.remove("hidden");
+  }
+};
 $("createStudentForm").onsubmit = async (e) => {
   e.preventDefault();
   $("createStudentError").classList.add("hidden");
@@ -672,6 +752,7 @@ $("createStudentForm").onsubmit = async (e) => {
       name: $("newStudentName").value.trim(),
       username: $("newStudentUsername").value.trim(),
       email: $("newStudentEmail").value.trim(),
+      contact_number: $("newStudentContact").value.trim(),
       branch: $("newStudentBranch").value.trim(),
       class_name: $("newStudentClass").value.trim(),
       password: $("newStudentPassword").value,
@@ -679,7 +760,7 @@ $("createStudentForm").onsubmit = async (e) => {
     $("adminStudentsMsg").textContent = res.message;
     $("adminStudentsMsg").classList.remove("hidden");
     e.target.reset();
-    loadAdminStudents();
+    await loadAdminStudents();
   } catch (err) {
     $("createStudentError").textContent = err.message;
     $("createStudentError").classList.remove("hidden");
@@ -1172,7 +1253,7 @@ async function showStudentDetail(username) {
     $("studentDetailTitle").textContent = st.display_name || st.username;
     $("studentDetailInfo").innerHTML =
       `<div class="quiz-meta">User ID (PRN): <b>${esc(st.username)}</b><br>` +
-      `Email: ${esc(st.email || "-")}<br>Branch / Class: <b>${esc(st.branch || "-")} / ${esc(st.class_name || "-")}</b><br>Status: ${esc(st.status)}` +
+      `Email: ${esc(st.email || "-")}<br>Contact: ${esc(st.contact_number || "-")}<br>Branch / Class: <b>${esc(st.branch || "-")} / ${esc(st.class_name || "-")}</b><br>Status: ${esc(st.status)}` +
       `${st.created_at ? `<br>Account created: ${new Date(st.created_at).toLocaleString()}` : ""}<br>` +
       `Total quizzes attempted: <b>${data.attempts.length}</b> &middot; ` +
       `Warnings recorded: <b>${data.warnings.length}</b></div>` +
