@@ -12,7 +12,7 @@ let questionSecondsLeft = [], lastTickAt = 0;
 let currentUser = null, loginRole = "admin", pendingQuiz = null;
 let quizSettings = { timer_per_question: 0, proctored: true, allow_previous: false };
 let expiredQuestions = new Set();
-const LOUD_THRESHOLD = 0.08;
+const LOUD_THRESHOLD = 0.035;
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -90,19 +90,20 @@ const proctor = {
   enabled: false, active: false, warnings: 0, away: false,
   stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
   detectTimer: null, detecting: false, faceDetector: null, cocoModel: null,
+  blazeModel: null,
   // A clearly detected mobile phone warns on the first check; a second
   // person needs 2 checks and no-face needs 3 (brief look-downs are OK).
   tracker: window.ProctorDetection
     ? new window.ProctorDetection.IssueTracker({
-        requiredStreak: 2, cooldownMs: 15000,
+        requiredStreak: 2, cooldownMs: 15000, windowMs: 6000,
         requiredStreaks: { phone: 1, "second-person": 2, "no-face": 3 },
         cooldowns: { phone: 10000 },
       })
     : null,
   loudMonitor: window.ProctorDetection
     ? new window.ProctorDetection.LoudAudioMonitor(
-        { threshold: LOUD_THRESHOLD, sustainedMs: 1500, graceMs: 600,
-          cooldownMs: 15000 })
+        { threshold: LOUD_THRESHOLD, sustainedMs: 1000, graceMs: 900,
+          cooldownMs: 10000 })
     : null,
 };
 
@@ -198,8 +199,11 @@ async function startCameraMic() {
   }
   try {
     proctor.stream = await navigator.mediaDevices.getUserMedia({ video: true,
+      // Auto-gain ON boosts quiet speech so loud talking is actually
+      // measurable; echo/noise processing stays off so the voice is
+      // not filtered away before it reaches the analyser.
       audio: { echoCancellation: false, noiseSuppression: false,
-               autoGainControl: false } });
+               autoGainControl: true } });
   } catch {
     $("cameraStatus").textContent = "Camera: access denied / off";
     $("micStatus").textContent = "Microphone: access denied / off";
@@ -230,40 +234,70 @@ async function startCameraMic() {
   if (vTrack) setupDetection();
   else $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
 }
-function startMicLevel(stream) {
+function ensureAudioContext() {
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
-    proctor.audioCtx = new Ctx();
+    if (!Ctx) return null;
+    if (!proctor.audioCtx || proctor.audioCtx.state === "closed")
+      proctor.audioCtx = new Ctx();
     if (proctor.audioCtx.state === "suspended")
       proctor.audioCtx.resume().catch(() => {});
-    const analyser = proctor.audioCtx.createAnalyser();
-    analyser.fftSize = 2048; analyser.smoothingTimeConstant = 0.3;
-    proctor.audioCtx.createMediaStreamSource(stream).connect(analyser);
-    const data = new Uint8Array(analyser.frequencyBinCount);
+    return proctor.audioCtx;
+  } catch { return null; }
+}
+// Any tap/click during the quiz also resumes a suspended context.
+document.addEventListener("pointerdown", () => {
+  if (proctor.active) ensureAudioContext();
+});
+function startMicLevel(stream) {
+  try {
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+    // Float samples measure quiet speech far more precisely than the
+    // byte data (whose smallest step is 1/128); byte data is fallback.
+    const floatData = analyser.getFloatTimeDomainData
+      ? new Float32Array(analyser.fftSize) : null;
+    const byteData = new Uint8Array(analyser.fftSize);
     proctor.micTimer = setInterval(() => {
-      analyser.getByteTimeDomainData(data);
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
       let peak = 0, sumSq = 0;
-      data.forEach((v) => {
-        const d = (v - 128) / 128;
-        peak = Math.max(peak, Math.abs(v - 128));
-        sumSq += d * d;
-      });
-      const rms = Math.sqrt(sumSq / data.length); // 0..1 loudness
-      $("micLevelBar").style.width = `${Math.min(100, peak * 2)}%`;
-      $("micLevelBar").style.background = rms > LOUD_THRESHOLD ? "var(--bad)" : "var(--ok)";
+      if (floatData) {
+        analyser.getFloatTimeDomainData(floatData);
+        floatData.forEach((d) => {
+          peak = Math.max(peak, Math.abs(d)); sumSq += d * d;
+        });
+      } else {
+        analyser.getByteTimeDomainData(byteData);
+        byteData.forEach((v) => {
+          const d = (v - 128) / 128;
+          peak = Math.max(peak, Math.abs(d)); sumSq += d * d;
+        });
+      }
+      const rms = Math.sqrt(sumSq / analyser.fftSize); // 0..1 loudness
+      // Peak-aware level: speech peaks are much higher than its RMS.
+      const level = window.ProctorDetection
+        ? window.ProctorDetection.audioLevel(rms, peak) : rms;
+      $("micLevelBar").style.width = `${Math.min(100, peak * 200)}%`;
+      $("micLevelBar").style.background =
+        level > LOUD_THRESHOLD ? "var(--bad)" : "var(--ok)";
       if (proctor.active && proctor.loudMonitor) {
-        const issue = proctor.loudMonitor.observe(rms);
+        const issue = proctor.loudMonitor.observe(level);
+        const pct = Math.round(level * 100);
         if (issue) {
-          $("audioStatus").textContent = "Audio: loud sound detected (warning given)";
+          $("audioStatus").textContent =
+            `Audio: loud sound detected (warning given, level ${pct}%)`;
           addWarning(issue.reason, issue.type || "loud-audio");
-        } else if (rms > LOUD_THRESHOLD) {
-          $("audioStatus").textContent = "Audio: too loud, please stay silent...";
+        } else if (level > LOUD_THRESHOLD) {
+          $("audioStatus").textContent =
+            `Audio: too loud, please stay silent... (level ${pct}%)`;
         } else {
-          $("audioStatus").textContent = "Audio: normal";
+          $("audioStatus").textContent = `Audio: normal (level ${pct}%)`;
         }
       }
-    }, 120);
+    }, 80);
   } catch { /* level meter is optional */ }
 }
 // ---- AI camera detection: second person / mobile phone / no face --------
@@ -290,29 +324,43 @@ async function setupDetection() {
     try { proctor.faceDetector = new window.FaceDetector({ fastMode: true }); }
     catch { proctor.faceDetector = null; }
   }
-  if (!window.cocoSsd) {
+  if (!window.cocoSsd || !window.blazeface) {
     try {
       await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js");
-      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
-    } catch { /* offline or blocked: face detection may still work */ }
+      await Promise.allSettled([
+        loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"),
+        // BlazeFace counts faces where the native FaceDetector API is
+        // missing (iPhone Safari): a second person often shows only a
+        // head behind the student, which COCO-SSD "person" misses.
+        loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.1.0/dist/blazeface.min.js"),
+      ]);
+    } catch { /* offline or blocked: native face detection may still work */ }
   }
-  if (window.cocoSsd && !proctor.cocoModel) {
-    // mobilenet_v2 is more accurate for small objects like a mobile
-    // phone than the lite model; fall back to lite if it cannot load.
-    try { proctor.cocoModel = await window.cocoSsd.load({ base: "mobilenet_v2" }); }
-    catch {
-      try { proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" }); }
-      catch { proctor.cocoModel = null; }
-    }
-  }
+  await Promise.allSettled([
+    (async () => {
+      if (!window.cocoSsd || proctor.cocoModel) return;
+      // mobilenet_v2 is more accurate for small objects like a mobile
+      // phone than the lite model; fall back to lite if it cannot load.
+      try { proctor.cocoModel = await window.cocoSsd.load({ base: "mobilenet_v2" }); }
+      catch {
+        try { proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" }); }
+        catch { proctor.cocoModel = null; }
+      }
+    })(),
+    (async () => {
+      if (!window.blazeface || proctor.blazeModel || proctor.faceDetector) return;
+      try { proctor.blazeModel = await window.blazeface.load(); }
+      catch { proctor.blazeModel = null; }
+    })(),
+  ]);
   if (!proctor.active) return;
-  if (!proctor.faceDetector && !proctor.cocoModel) {
+  if (!proctor.faceDetector && !proctor.blazeModel && !proctor.cocoModel) {
     status("AI proctoring: detection not available in this browser (camera preview only)");
     return;
   }
   status("AI proctoring: watching for second person, mobile phone and no face");
   clearInterval(proctor.detectTimer);
-  proctor.detectTimer = setInterval(runDetection, 1200);
+  proctor.detectTimer = setInterval(runDetection, 800);
   runDetection();
 }
 async function runDetection() {
@@ -325,13 +373,18 @@ async function runDetection() {
     if (proctor.faceDetector) {
       try { faceCount = (await proctor.faceDetector.detect(video)).length; }
       catch { faceCount = null; }
+    } else if (proctor.blazeModel) {
+      try {
+        faceCount = (await proctor.blazeModel.estimateFaces(video, false)).length;
+      } catch { faceCount = null; }
     }
     if (proctor.cocoModel) {
       try {
-        // Low min-score + phone threshold: phones are small and were
-        // missed at 0.6. A phone above 0.35 counts as detected.
-        const preds = await proctor.cocoModel.detect(video, 20, 0.3);
-        personCount = preds.filter((p) => p.class === "person" && p.score > 0.5).length;
+        // Low thresholds: phones are small and a second person is often
+        // partly hidden behind the student, so both were missed at the
+        // old 0.5-0.6 scores. Person/phone above 0.35 counts.
+        const preds = await proctor.cocoModel.detect(video, 20, 0.25);
+        personCount = preds.filter((p) => p.class === "person" && p.score > 0.35).length;
         const phones = preds.filter((p) => p.class === "cell phone" && p.score > 0.35);
         phoneDetected = phones.length > 0;
         phoneScore = phones.length ? Math.max(...phones.map((p) => p.score)) : 0;
@@ -339,11 +392,15 @@ async function runDetection() {
     }
     if (!proctor.active) return;
     const issue = window.ProctorDetection.evaluateFrame({ faceCount, personCount, phoneDetected });
+    const counts =
+      `${faceCount == null ? "?" : faceCount} face(s), ` +
+      `${personCount == null ? "?" : personCount} person(s) in camera`;
     $("detectionStatus").textContent = issue
       ? `AI proctoring: ${issue.reason}` +
         (issue.type === "phone" && phoneScore
-          ? ` (${Math.round(phoneScore * 100)}% confidence)` : "")
-      : "AI proctoring: face detected, no phone or second person";
+          ? ` (${Math.round(phoneScore * 100)}% confidence)` : "") +
+        ` - ${counts}`
+      : `AI proctoring: watching - ${counts}`;
     const warn = proctor.tracker && proctor.tracker.observe(issue);
     if (warn) addWarning(warn.reason, warn.type);
   } finally {
@@ -767,18 +824,25 @@ async function loadQuizLists() {
       bindDeleteButtons();
     } else {
       $("quizList").innerHTML = quizzes.length ? quizzes.map((q) => {
-        const open = q.is_open !== false &&
+        // One attempt only: a submitted quiz can never be restarted.
+        const submitted = !!q.submitted;
+        const open = !submitted && q.is_open !== false &&
           q.schedule_status !== "upcoming" && q.schedule_status !== "ended";
-        const label = open ? "Start Quiz"
+        const label = submitted ? "Quiz Submitted"
+          : open ? "Start Quiz"
           : (q.schedule_status === "ended" ? "Ended" : "Upcoming");
         return `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
          <div class="quiz-meta">${meta(q)}<br>` +
-          (open ? "Access code required &mdash; given by your Admin"
+          (submitted
+            ? `<b>Quiz Submitted</b>${q.submitted_at
+                ? " on " + esc(new Date(q.submitted_at).toLocaleString()) : ""}` +
+              " &mdash; each student can attempt a quiz only once."
+            : open ? "Access code required &mdash; given by your Admin"
                 : esc(q.schedule_status === "ended"
                     ? "This quiz has ended and can no longer be started."
                     : "This quiz is scheduled. You can start it at the start date/time above.")) +
          `</div></div>
-         <button class="btn primary" type="button" ${open ? "" : "disabled"} data-start-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">${label}</button></div>`;
+         <button class="btn ${submitted ? "secondary" : "primary"}" type="button" ${open ? "" : "disabled"} data-start-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">${label}</button></div>`;
       }).join("")
         : `<p class="muted">No quizzes are available yet. Please ask your Admin to publish a quiz.</p>`;
       document.querySelectorAll("[data-start-quiz]").forEach((btn) => {
@@ -999,7 +1063,7 @@ function showInstructions(meta, code) {
   pendingQuiz = { quiz_id: meta.quiz_id, title: meta.title, access_code: code };
   $("instructionsQuizTitle").textContent = meta.title || "Quiz";
   $("instructionsMeta").textContent =
-    `${meta.question_count} questions - ${timerText(meta)} - ` +
+    `${meta.question_count} questions - One attempt only - ${timerText(meta)} - ` +
     `Previous question: ${meta.allow_previous ? "allowed" : "not allowed"} - ` +
     `${scheduleText(meta)} - ` +
     `Proctored Mode: ${meta.proctored ? "On (camera + microphone)" : "Off"}`;
@@ -1012,6 +1076,7 @@ function showInstructions(meta, code) {
 }
 $("startQuizBtn").onclick = async () => {
   if (!pendingQuiz || !$("agreeCheckbox").checked) return;
+  ensureAudioContext();  // inside the click, so it is not suspended
   $("startQuizBtn").disabled = true;
   try {
     quiz = await api(`/api/quizzes/${encodeURIComponent(pendingQuiz.quiz_id)}/start`, {
@@ -1339,7 +1404,13 @@ async function submitQuiz() {
        <p>Your answer: <b>${r.selected || "Not attempted"}</b></p>
        <p>Correct answer: <b>${r.correct_answer}</b></p></div>`).join("");
     await loadHistory();
-  } catch (e) { submitting = false; alert(e.message); }
+    await loadQuizLists();
+  } catch (e) {
+    submitting = false; alert(e.message);
+    // Already submitted (e.g. in another tab): back to the list,
+    // which now shows "Quiz Submitted" for this quiz.
+    if (/quiz submitted|only once/i.test(e.message)) goHome();
+  }
 }
 
 function goHome() {

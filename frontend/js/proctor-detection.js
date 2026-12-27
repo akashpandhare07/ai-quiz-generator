@@ -24,9 +24,13 @@
     return null;
   }
 
-  // Turns per-frame issues into warnings without spamming: an issue must
-  // be seen in `requiredStreak` consecutive checks, and the same issue
-  // type can warn at most once per `cooldownMs`.
+  // Turns per-frame issues into warnings without spamming: an issue
+  // must be seen `requiredStreak` times within `windowMs`, and the same
+  // issue type can warn at most once per `cooldownMs`. Sightings are
+  // counted in a sliding window instead of requiring strictly
+  // consecutive checks: camera models flicker (a second person is seen,
+  // missed for one check, seen again), and resetting on every clear
+  // frame meant such warnings never fired.
   function IssueTracker(options) {
     options = options || {};
     this.requiredStreak = options.requiredStreak || 2;
@@ -36,27 +40,29 @@
     this.requiredStreaks = options.requiredStreaks || {};
     this.cooldowns = options.cooldowns || {};
     this.cooldownMs = options.cooldownMs == null ? 15000 : options.cooldownMs;
-    this.streakType = null;
-    this.streak = 0;
+    this.windowMs = options.windowMs == null ? 6000 : options.windowMs;
+    this.sightings = {};   // type -> [timestamps within the window]
     this.lastWarnedAt = {};
   }
   IssueTracker.prototype.observe = function (issue, now) {
     now = now == null ? Date.now() : now;
-    if (!issue) { this.streakType = null; this.streak = 0; return null; }
-    if (issue.type === this.streakType) this.streak++;
-    else { this.streakType = issue.type; this.streak = 1; }
+    if (!issue) return null;  // clear frame: sightings expire by time
+    var seen = (this.sightings[issue.type] || [])
+      .filter(function (at) { return now - at <= this.windowMs; }, this);
+    seen.push(now);
+    this.sightings[issue.type] = seen;
     var required = this.requiredStreaks[issue.type] || this.requiredStreak;
-    if (this.streak < required) return null;
+    if (seen.length < required) return null;
     var cooldown = this.cooldowns[issue.type] == null
       ? this.cooldownMs : this.cooldowns[issue.type];
     var last = this.lastWarnedAt[issue.type];
     if (last != null && now - last < cooldown) return null;
     this.lastWarnedAt[issue.type] = now;
-    this.streak = 0; this.streakType = null;
+    this.sightings[issue.type] = [];
     return issue;
   };
   IssueTracker.prototype.reset = function () {
-    this.streakType = null; this.streak = 0; this.lastWarnedAt = {};
+    this.sightings = {}; this.lastWarnedAt = {};
   };
 
   // Loud-audio monitor: counts loud time cumulatively. Normal speech
@@ -67,10 +73,12 @@
   // so it counts toward the 3-warning auto-submit.
   function LoudAudioMonitor(options) {
     options = options || {};
-    this.threshold = options.threshold == null ? 0.08 : options.threshold;
-    this.sustainedMs = options.sustainedMs == null ? 1500 : options.sustainedMs;
-    this.graceMs = options.graceMs == null ? 600 : options.graceMs;
-    this.cooldownMs = options.cooldownMs == null ? 15000 : options.cooldownMs;
+    // Phone/laptop microphones report normal-to-loud speech at a low
+    // RMS (often 0.02-0.06), so the old 0.08 threshold rarely fired.
+    this.threshold = options.threshold == null ? 0.035 : options.threshold;
+    this.sustainedMs = options.sustainedMs == null ? 1000 : options.sustainedMs;
+    this.graceMs = options.graceMs == null ? 900 : options.graceMs;
+    this.cooldownMs = options.cooldownMs == null ? 10000 : options.cooldownMs;
     this.loudMs = 0; this.quietMs = 0;
     this.lastAt = null; this.wasLoud = false; this.lastWarnedAt = null;
   }
@@ -97,8 +105,16 @@
     this.wasLoud = false; this.lastWarnedAt = null;
   };
 
+  // Effective loudness from one analyser frame. Speech peaks are much
+  // higher than its RMS, so a peak-aware level detects talking far
+  // more reliably than RMS alone; the sustained-time requirement in
+  // LoudAudioMonitor still stops a cough or click from warning.
+  function audioLevel(rms, peak) {
+    return Math.max(rms || 0, (peak || 0) * 0.5);
+  }
+
   var api = { evaluateFrame: evaluateFrame, IssueTracker: IssueTracker,
-              LoudAudioMonitor: LoudAudioMonitor };
+              LoudAudioMonitor: LoudAudioMonitor, audioLevel: audioLevel };
   global.ProctorDetection = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
