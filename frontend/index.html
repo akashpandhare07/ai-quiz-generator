@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AI Quiz Generator from Notes</title>
-<link rel="stylesheet" href="/css/style.css">
+<link rel="stylesheet" href="/css/style.css?v=2">
 </head>
 <body>
 <header class="topbar">
@@ -154,35 +154,53 @@
   </section>
 
   <section id="inputSection" class="card hidden">
-    <h2>Admin Panel &mdash; Add Notes</h2>
-    <label class="field-label" for="quizTitleInput">Quiz Title</label>
-    <input id="quizTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g. Photosynthesis Quiz">
+    <h2>Create Quiz</h2>
+    <p class="muted">Only 2 steps: paste your notes, then publish. Everything else already has smart defaults.</p>
+
+    <h3 class="step-heading"><span class="step-num">1</span> Add Notes</h3>
+    <label class="field-label" for="quizTitleInput">Quiz Title <span class="muted">(optional)</span></label>
+    <input id="quizTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g. Photosynthesis Quiz (leave blank for auto title)">
+    <label class="field-label" for="notes">Notes</label>
     <textarea id="notes" rows="9" placeholder="Paste your notes here (at least 5-6 complete sentences)..."></textarea>
     <div class="row wrap">
       <label class="btn secondary">Upload .txt<input id="fileInput" type="file" accept=".txt" hidden></label>
       <button id="sampleBtn" class="btn secondary" type="button">Load Sample Notes</button>
-      <button id="analyzeBtn" class="btn secondary" type="button">Analyze Notes</button>
       <span id="wordCount" class="muted">0 words</span>
     </div>
-    <div id="analysis" class="analysis hidden"></div>
 
-    <div class="config">
+    <h3 class="step-heading"><span class="step-num">2</span> Quick Settings</h3>
+    <div class="config quick-config">
       <div><label>Difficulty</label>
         <div class="segmented" id="difficulty">
           <button type="button" data-value="easy">Easy</button>
           <button type="button" data-value="medium" class="active">Medium</button>
           <button type="button" data-value="hard">Hard</button>
         </div></div>
-      <div><label>Questions</label>
-        <select id="count"><option>5</option><option>10</option><option>15</option><option>20</option></select></div>
+      <div><label for="count">Questions</label>
+        <select id="count"><option>5</option><option selected>10</option><option>15</option><option>20</option></select></div>
       <div><label for="timer">Seconds per Question</label>
         <input id="timer" class="text-input" type="number" min="0" max="600" step="5" value="30">
-        <small class="muted">Time for each question. Enter 0 for no timer.</small></div>
+        <small class="muted">30 seconds is a good default. Enter 0 for no timer.</small></div>
+    </div>
+    <p id="quizSummary" class="success-box"></p>
+    <p id="totalTimeSummary" class="hidden"></p>
+
+    <details class="advanced-options" id="advancedOptions">
+      <summary>Advanced Options <span class="muted">(optional &mdash; only if you need them)</span></summary>
+      <div class="config">
       <div><label for="totalTime">Total Quiz Time (minutes)</label>
-        <input id="totalTime" class="text-input" type="number" min="0" max="200" step="0.5" value="2.5">
-        <small class="muted">Set the total time for the whole quiz, or set seconds per question above &mdash; both stay in sync.</small></div>
+        <input id="totalTime" class="text-input" type="number" min="0" max="200" step="0.5" value="5">
+        <small class="muted">Alternative to seconds per question &mdash; both stay in sync.</small></div>
+      <div><label>Per-Question Timer</label>
+        <select id="perQuestionTimer"><option value="1" selected>On</option><option value="0">Off (no timer)</option></select>
+        <small class="muted">Off: students get unlimited time.</small></div>
+      <div><label>Proctored Mode</label>
+        <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select>
+        <small class="muted">On is recommended for exams.</small></div>
+      <div><label>Allow Previous Question</label>
+        <select id="allowPrevious"><option value="0" selected>No (Next only)</option><option value="1">Yes (can go back)</option></select></div>
       <div><label>Shuffle Questions</label>
-        <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
+        <select id="shuffle"><option value="1" selected>Yes</option><option value="0">No</option></select></div>
       <div><label>Schedule for Branch</label>
         <details class="checklist-dropdown" id="quizBranchDropdown">
           <summary id="quizBranchSummary">All Branches</summary>
@@ -197,7 +215,7 @@
             <label><input type="checkbox" value="Civil"> Civil</label>
           </div>
         </details>
-        <small class="muted">Select one or more branches. Students of any selected branch will see the quiz.</small></div>
+        <small class="muted">Default: all branches can see the quiz.</small></div>
       <div><label>Schedule for Class</label>
         <details class="checklist-dropdown" id="quizClassDropdown">
           <summary id="quizClassSummary">All Classes</summary>
@@ -209,31 +227,28 @@
             <label><input type="checkbox" value="BE"> BE</label>
           </div>
         </details>
-        <small class="muted">Select one or more classes. Students of any selected class will see the quiz.</small></div>
+        <small class="muted">Default: all classes can see the quiz.</small></div>
       <div><label for="quizStartAt">Quiz Start Date &amp; Time</label>
         <input id="quizStartAt" class="text-input" type="datetime-local">
-        <small class="muted">Optional. Students can start only from this date/time. Leave blank to open immediately.</small></div>
+        <small class="muted">Optional. Leave blank to open immediately.</small></div>
       <div><label for="quizEndAt">Quiz End Date &amp; Time</label>
         <input id="quizEndAt" class="text-input" type="datetime-local">
-        <small class="muted">Optional. Students cannot start after this date/time. Leave blank for no closing time.</small></div>
-      <div><label>Per-Question Timer</label>
-        <select id="perQuestionTimer"><option value="1" selected>On</option><option value="0">Off (no timer)</option></select>
-        <small class="muted">On: each question gets the seconds set above. Off: unlimited time.</small></div>
-      <div><label>Allow Previous Question</label>
-        <select id="allowPrevious"><option value="0" selected>No (Next only)</option><option value="1">Yes (can go back)</option></select>
-        <small class="muted">Yes: students can go back to previous questions during the quiz.</small></div>
-      <div><label>Proctored Mode</label>
-        <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
-    </div>
-    <p id="totalTimeSummary" class="success-box"></p>
-    <p class="muted proctor-note">Proctored Mode: the quiz opens in fullscreen with a live camera and microphone preview.
-    AI detection in the student's browser warns if a second person or a mobile phone is seen in the camera, or if no face is detected.
-    Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning; 3 warnings auto-submit the quiz.
-    Copy, paste and right-click are disabled during the quiz. When a warning is detected, one camera snapshot is captured and
-    sent to you as photo proof (see Warning Proof); there is no continuous recording.</p>
+        <small class="muted">Optional. Leave blank for no closing time.</small></div>
+      </div>
+      <div class="row wrap">
+        <button id="analyzeBtn" class="btn secondary" type="button">Analyze Notes (optional)</button>
+      </div>
+      <div id="analysis" class="analysis hidden"></div>
+      <p class="muted proctor-note">Proctored Mode: fullscreen quiz with live camera/microphone. AI warns for a second person,
+      mobile phone, no face or loud audio; tab switching, leaving fullscreen or turning camera/microphone off also warns.
+      3 warnings auto-submit. Copy/paste/right-click are disabled. One snapshot is sent to you as photo proof only when a
+      warning occurs; there is no continuous recording.</p>
+    </details>
+
     <p id="error" class="error hidden"></p>
     <div id="publishedMsg" class="success-box hidden"></div>
     <button id="generateBtn" class="btn primary big" type="button">Generate &amp; Publish Quiz</button>
+    <p class="muted center">After publishing, you will get a quiz access code to give your students.</p>
   </section>
 
   <section id="adminQuizzesSection" class="card hidden">
@@ -384,8 +399,13 @@
 
   <section id="adminWarningsSection" class="card hidden">
     <div class="row space"><h2>Warning Photo Proof</h2>
-      <button id="refreshWarningsBtn" class="btn secondary" type="button">Refresh</button></div>
-    <p class="muted">Invalid activity detected during proctored quizzes. A camera snapshot is captured only at the moment a warning is given.</p>
+      <span class="row wrap" style="margin:0">
+        <button id="deleteAllWarningsBtn" class="btn danger" type="button">Delete All Proof</button>
+        <button id="refreshWarningsBtn" class="btn secondary" type="button">Refresh</button>
+      </span></div>
+    <p class="muted">Invalid activity detected during proctored quizzes. A camera snapshot is captured only at the moment a warning is given.
+    Deleting proof removes only the photo record; the student's attempt, marks and warning count stay unchanged.</p>
+    <p id="warningProofMsg" class="success hidden" role="status"></p>
     <div id="warningProofList"></div>
   </section>
 
@@ -400,7 +420,7 @@
   </section>
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
-<script src="/js/proctor-detection.js?v=3"></script>
-<script src="/js/app.js?v=24"></script>
+<script src="/js/proctor-detection.js?v=4"></script>
+<script src="/js/app.js?v=27"></script>
 </body>
 </html>
