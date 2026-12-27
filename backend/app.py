@@ -23,6 +23,10 @@ API:
   POST /api/login           {username, password, role} -> session login
   POST /api/logout          end the session
   GET  /api/me              current logged-in user
+  PUT  /api/admin/settings  {current_password, username, email,
+                             new_password?} change own Admin
+                             username/email/password (admin; current
+                             password required)
   GET  /api/sample          sample notes (admin)
   POST /api/analyze         {notes} -> content analysis (admin)
   POST /api/extract-notes   multipart file -> notes text extracted
@@ -342,6 +346,62 @@ def logout():
 @app.get("/api/me")
 def me():
     return jsonify({"user": current_user()})
+
+
+@app.put("/api/admin/settings")
+@login_required("admin")
+def admin_settings():
+    """Admin changes their own username/email and optionally password.
+
+    The current password is required (rate-limited like login), the
+    new password is optional (blank = keep current), and the session
+    is updated so the Admin stays logged in under the new username.
+    """
+    user = current_user()
+    data = request.get_json(silent=True) or {}
+    current_password = data.get("current_password") or ""
+    username = (data.get("username") or "").strip().lower()[:80]
+    email = (data.get("email") or "").strip().lower()[:160]
+    new_password = data.get("new_password") or ""
+    if not current_password:
+        return jsonify({"error": "Please enter your current password."}), 400
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._%+\-@]{2,79}", username):
+        return jsonify({"error": "Username must be 3-80 characters: "
+                        "letters, numbers, dot, underscore, hyphen or @."}), 400
+    if not EMAIL_RE.match(email):
+        return jsonify({"error": "Please enter a valid email address."}), 400
+    if new_password and len(new_password) < 8:
+        return jsonify({"error": "New password must be at least "
+                        "8 characters."}), 400
+    if new_password and new_password == current_password:
+        return jsonify({"error": "New password must be different from "
+                        "the current password."}), 400
+    rate_key = f"admin-settings:{_client_ip()}:{user['username']}"
+    if _rate_limited(rate_key, 10, 300):
+        return jsonify({"error": "Too many incorrect current-password "
+                        "attempts. Please wait 5 minutes and try again."}), 429
+    try:
+        updated = database.update_admin_account(
+            user["username"], current_password, username, email,
+            new_password or None)
+    except database.InvalidCurrentPasswordError:
+        _rate_hit(rate_key)
+        return jsonify({"error": "Current password is incorrect."}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    if not updated:
+        session.clear()
+        return jsonify({"error": "Admin account not found. "
+                        "Please log in again."}), 404
+    _rate_clear(rate_key)
+    session["user"] = updated
+    return jsonify({
+        "user": updated,
+        "message": "Admin settings saved. From your next login, use "
+                   f"username/email {updated['username']}"
+                   + (" with your new password." if new_password
+                      else " with your current password."),
+    })
 
 
 

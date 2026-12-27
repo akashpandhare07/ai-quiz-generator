@@ -26,6 +26,11 @@ DB_PATH = os.environ.get(
 # var and restart. A missing account is created only if its env
 # password is set. Set these on the host BEFORE the database is ever
 # reset, or seed accounts cannot be recreated.
+# Exception: if the Admin changes their own username/password in
+# Admin Settings, that choice is stored in app_settings and wins over
+# the env values on restart (otherwise seeding would recreate the old
+# Admin login / revert the new password). A database reset loses
+# app_settings too, so the env values take over again after a reset.
 DEMO_ADMIN_USERNAME = "admin"
 PRIMARY_ADMIN_USERNAME = os.environ.get(
     "PRIMARY_ADMIN_USERNAME", "akashpandhare8530@gmail.com")
@@ -100,6 +105,19 @@ def _add_column_if_missing(conn, table, column, definition):
     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
     if column not in columns:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _get_setting(conn, key):
+    row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def _set_setting(conn, key, value):
+    conn.execute(
+        "INSERT INTO app_settings (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value))
 
 
 def init_db():
@@ -197,6 +215,15 @@ def init_db():
                 created_at TEXT
             )"""
         )
+        # Key/value settings. Used to remember an Admin Settings
+        # username/password change for a seeded Admin account so a
+        # restart does not recreate/revert the env-seeded login.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )"""
+        )
         conn.execute("UPDATE users SET status = 'approved'"
                      " WHERE status IS NULL OR status = ''")
         # Indexes for the hot paths (login, quiz list, one-attempt
@@ -234,14 +261,38 @@ def init_db():
         # slow, and resetting them would undo any password change.
         # Existing rows keep their password; role/status are repaired.
         def _seed(username, password, role, display_name,
-                  branch=None, class_name=None, keep_display=False):
+                  branch=None, class_name=None, keep_display=False,
+                  seed_key=None):
+            # A seeded Admin who changed their username in Admin
+            # Settings keeps the new username: seeding must find that
+            # row instead of recreating the old env username as a
+            # second Admin account.
+            effective_username = username
+            password_overridden = False
+            if seed_key:
+                stored = _get_setting(conn, f"seed_username:{seed_key}")
+                if stored:
+                    effective_username = stored
+                password_overridden = _get_setting(
+                    conn, f"seed_password_overridden:{seed_key}") == "1"
             row = conn.execute(
-                "SELECT id, password_hash FROM users WHERE username = ?",
-                (username,)).fetchone()
+                "SELECT id, password_hash FROM users"
+                " WHERE username = ? COLLATE NOCASE",
+                (effective_username,)).fetchone()
+            if row is None and effective_username != username:
+                row = conn.execute(
+                    "SELECT id, password_hash FROM users"
+                    " WHERE username = ? COLLATE NOCASE",
+                    (username,)).fetchone()
+                if row is not None:
+                    effective_username = username
             if row:
                 # Env password (when set) is the source of truth:
                 # this is how a leaked/known seed password is rotated.
-                if password and not check_password_hash(
+                # Unless the Admin set a new password in Admin
+                # Settings - that newer choice must not be reverted.
+                if password and not password_overridden \
+                        and not check_password_hash(
                         row["password_hash"], password):
                     conn.execute(
                         "UPDATE users SET password_hash = ? WHERE id = ?",
@@ -253,27 +304,32 @@ def init_db():
                     (role, row["id"]) if keep_display
                     else (role, display_name, row["id"]))
             elif not password:
-                print(f"WARNING: seed account {username} not created: "
-                      "its password env var is not set.")
+                print(f"WARNING: seed account {effective_username} not "
+                      "created: its password env var is not set.")
             else:
                 conn.execute(
                     "INSERT INTO users (username, password_hash, role,"
                     " display_name, status, branch, class_name)"
                     " VALUES (?, ?, ?, ?, 'approved', ?, ?)",
-                    (username, _hash_password(password), role,
+                    (effective_username, _hash_password(password), role,
                      display_name, branch, class_name))
         demo_password = os.environ.get("DEMO_ADMIN_PASSWORD")
         if demo_password:
             _seed(DEMO_ADMIN_USERNAME, demo_password,
-                  "admin", "Administrator")
+                  "admin", "Administrator", seed_key="demo_admin")
         else:
             # No demo password configured: remove the well-known demo
-            # Admin account entirely instead of leaving it guessable.
-            conn.execute("DELETE FROM users WHERE username = ?"
-                         " AND role = 'admin'", (DEMO_ADMIN_USERNAME,))
+            # Admin account entirely instead of leaving it guessable
+            # (including under a username changed in Admin Settings).
+            demo_username = _get_setting(
+                conn, "seed_username:demo_admin") or DEMO_ADMIN_USERNAME
+            conn.execute("DELETE FROM users WHERE role = 'admin'"
+                         " AND (username = ? COLLATE NOCASE"
+                         " OR username = ? COLLATE NOCASE)",
+                         (DEMO_ADMIN_USERNAME, demo_username))
         _seed(PRIMARY_ADMIN_USERNAME,
               os.environ.get("PRIMARY_ADMIN_PASSWORD"),
-              "admin", PRIMARY_ADMIN_NAME)
+              "admin", PRIMARY_ADMIN_NAME, seed_key="primary_admin")
         group_passwords = _group_member_passwords()
         for username, display_name in GROUP_MEMBER_USERS:
             # keep_display: Admin edits to a member's name/branch/class
@@ -345,6 +401,84 @@ def get_user(username):
             (username,),
         ).fetchone()
     return _public_user(row) if row else None
+
+
+class InvalidCurrentPasswordError(Exception):
+    """Raised when Admin Settings is saved with a wrong password."""
+
+
+def update_admin_account(current_username, current_password,
+                         new_username, new_email, new_password=None):
+    """Admin changes their own username/email and optionally password.
+
+    The current password must be correct. Raises
+    InvalidCurrentPasswordError for a wrong current password and
+    ValueError if the new username/email collides with another
+    account (login accepts username OR email, so neither may match
+    another account's username or email). Returns the updated user,
+    or None if the Admin account no longer exists.
+
+    For a seeded Admin (primary/demo) the new username - and that the
+    password was changed here - is remembered in app_settings so
+    restart seeding neither recreates the old login nor reverts the
+    new password to the env value.
+    """
+    new_username = (new_username or "").strip().lower()
+    new_email = (new_email or "").strip().lower() or None
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, username, password_hash FROM users"
+            " WHERE username = ? COLLATE NOCASE AND role = 'admin'"
+            " AND deleted_at IS NULL", (current_username,)).fetchone()
+        if not row:
+            return None
+        if not check_password_hash(row["password_hash"],
+                                   current_password or ""):
+            raise InvalidCurrentPasswordError(
+                "Current password is incorrect.")
+        for value, label in ((new_username, "username"),
+                             (new_email, "email")):
+            if value and conn.execute(
+                    "SELECT 1 FROM users WHERE id != ?"
+                    " AND (username = ? COLLATE NOCASE"
+                    " OR (deleted_at IS NULL"
+                    " AND email = ? COLLATE NOCASE))",
+                    (row["id"], value, value)).fetchone():
+                raise ValueError(
+                    f"This {label} is already used by another account.")
+        if new_password:
+            conn.execute(
+                "UPDATE users SET username = ?, email = ?,"
+                " password_hash = ? WHERE id = ?",
+                (new_username, new_email, _hash_password(new_password),
+                 row["id"]))
+        else:
+            conn.execute(
+                "UPDATE users SET username = ?, email = ? WHERE id = ?",
+                (new_username, new_email, row["id"]))
+        # Keep quiz ownership pointing at the renamed Admin.
+        conn.execute(
+            "UPDATE quizzes SET created_by = ?"
+            " WHERE created_by = ? COLLATE NOCASE",
+            (new_username, row["username"]))
+        # Which seeded Admin is this (if any)? Match the env username
+        # or the username stored by an earlier Admin Settings change.
+        seed_key = None
+        for key, env_username in (
+                ("primary_admin", PRIMARY_ADMIN_USERNAME),
+                ("demo_admin", DEMO_ADMIN_USERNAME)):
+            stored = _get_setting(conn, f"seed_username:{key}")
+            if row["username"].lower() in (
+                    env_username.lower(), (stored or "").lower()):
+                seed_key = key
+                break
+        if seed_key:
+            _set_setting(conn, f"seed_username:{seed_key}", new_username)
+            if new_password:
+                _set_setting(
+                    conn, f"seed_password_overridden:{seed_key}", "1")
+    return get_user(new_username)
 
 
 def create_student(username, password, display_name, email=None,
