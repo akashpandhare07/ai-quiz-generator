@@ -157,7 +157,7 @@
     <p class="muted">Quiz: <b id="instructionsQuizTitle"></b><br><span id="instructionsMeta"></span></p>
     <div class="warning-box">
       <p><b>Please read carefully before starting:</b></p>
-      <ul>
+      <ul id="instructionsList">
         <li>Your <b>camera and microphone will stay ON</b> during the quiz (Proctored Mode).</li>
         <li>AI detection will watch for a <b>second person</b>, a <b>mobile phone</b>, <b>no face</b> in the camera, and <b>loud audio</b>.</li>
         <li>Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning.</li>
@@ -221,8 +221,27 @@
         <select id="perQuestionTimer"><option value="1" selected>On</option><option value="0">Off (no timer)</option></select>
         <small class="muted">Off: students get unlimited time.</small></div>
       <div><label>Proctored Mode</label>
-        <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select>
-        <small class="muted">On is recommended for exams.</small></div>
+        <select id="proctored"><option value="1" selected>On</option><option value="0">Off</option></select>
+        <small class="muted">On is recommended for exams. Choose checks below.</small></div>
+      <div><label>Proctoring Checks (select only what you want)</label>
+        <div class="checklist-menu proctor-checklist" id="createProctorOptions">
+          <label><input type="checkbox" id="createProctorSelectAll" checked> <b>Select All</b></label>
+          <label><input type="checkbox" class="create-proctor-option" value="camera" checked> Camera</label>
+          <label><input type="checkbox" class="create-proctor-option" value="microphone" checked> Microphone</label>
+          <label><input type="checkbox" class="create-proctor-option" value="phone_detection" checked> Mobile phone detection</label>
+          <label><input type="checkbox" class="create-proctor-option" value="second_person" checked> Second person detection</label>
+          <label><input type="checkbox" class="create-proctor-option" value="no_face" checked> No face detection</label>
+          <label><input type="checkbox" class="create-proctor-option" value="look_away" checked> Look away detection (approx.)</label>
+          <label><input type="checkbox" class="create-proctor-option" value="low_light" checked> Low light / camera too dark</label>
+          <label><input type="checkbox" class="create-proctor-option" value="loud_audio" checked> Loud audio warning</label>
+          <label><input type="checkbox" class="create-proctor-option" value="tab_switch" checked> Tab switch / window focus warning</label>
+          <label><input type="checkbox" class="create-proctor-option" value="fullscreen" checked> Fullscreen</label>
+          <label><input type="checkbox" class="create-proctor-option" value="multiple_tabs" checked> Multiple tabs detection</label>
+          <label><input type="checkbox" class="create-proctor-option" value="copy_paste" checked> Block copy / paste / right-click</label>
+          <label><input type="checkbox" class="create-proctor-option" value="screenshot" checked> Screenshot shortcut detection (best effort)</label>
+          <label><input type="checkbox" class="create-proctor-option" value="headphones" checked> Headphone/headset detection (best effort)</label>
+        </div>
+        <small class="muted">Only selected checks will warn. Camera checks need Camera; loud audio needs Microphone (ticked automatically). Screenshot/headphone detection is best-effort: browsers cannot detect every OS screenshot or whether headphones are worn.</small></div>
       <div><label>Allow Previous Question</label>
         <select id="allowPrevious"><option value="0" selected>No (Next only)</option><option value="1">Yes (can go back)</option></select></div>
       <div><label>Shuffle Questions</label>
@@ -281,6 +300,106 @@
     <div class="row space"><h2>Published Quizzes</h2>
       <button id="refreshAdminQuizzesBtn" class="btn secondary" type="button">Refresh</button></div>
     <p id="adminQuizMsg" class="success hidden"></p>
+    <form id="editQuizForm" class="hidden" autocomplete="off">
+      <h3>Edit Quiz</h3>
+      <p class="muted">Change the title, settings, schedule or access code. Questions and submitted attempts stay unchanged.</p>
+      <label class="field-label" for="editQuizTitle">Quiz Title</label>
+      <input id="editQuizTitle" class="text-input" type="text" maxlength="120" required>
+      <div class="config">
+        <div><label for="editQuizDifficulty">Difficulty</label>
+          <select id="editQuizDifficulty"><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></div>
+        <div><label for="editQuizTimer">Seconds per Question</label>
+          <input id="editQuizTimer" class="text-input" type="number" min="0" max="600" step="5"></div>
+        <div><label for="editQuizPerQuestionTimer">Per-Question Timer</label>
+          <select id="editQuizPerQuestionTimer"><option value="1">On</option><option value="0">Off (no timer)</option></select></div>
+        <div><label for="editQuizProctored">Proctored Mode</label>
+          <select id="editQuizProctored"><option value="1">On</option><option value="0">Off</option></select></div>
+        <div><label>Proctoring Checks (select only what you want)</label>
+        <div class="checklist-menu proctor-checklist" id="editProctorOptions">
+          <label><input type="checkbox" id="editProctorSelectAll" checked> <b>Select All</b></label>
+          <label><input type="checkbox" class="edit-proctor-option" value="camera" checked> Camera</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="microphone" checked> Microphone</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="phone_detection" checked> Mobile phone detection</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="second_person" checked> Second person detection</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="no_face" checked> No face detection</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="look_away" checked> Look away detection (approx.)</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="low_light" checked> Low light / camera too dark</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="loud_audio" checked> Loud audio warning</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="tab_switch" checked> Tab switch / window focus warning</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="fullscreen" checked> Fullscreen</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="multiple_tabs" checked> Multiple tabs detection</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="copy_paste" checked> Block copy / paste / right-click</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="screenshot" checked> Screenshot shortcut detection (best effort)</label>
+          <label><input type="checkbox" class="edit-proctor-option" value="headphones" checked> Headphone/headset detection (best effort)</label>
+        </div>
+        <small class="muted">Only selected checks will warn. Camera checks need Camera; loud audio needs Microphone (ticked automatically). Screenshot/headphone detection is best-effort: browsers cannot detect every OS screenshot or whether headphones are worn.</small></div>
+        <div><label for="editQuizAllowPrevious">Allow Previous Question</label>
+          <select id="editQuizAllowPrevious"><option value="0">No (Next only)</option><option value="1">Yes (can go back)</option></select></div>
+        <div><label>Schedule for Branch</label>
+          <details class="checklist-dropdown" id="editQuizBranchDropdown">
+            <summary id="editQuizBranchSummary">All Branches</summary>
+            <div class="checklist-menu" id="editQuizBranch">
+              <label><input type="checkbox" value="All Branches" checked> All Branches</label>
+              <label><input type="checkbox" value="CSE"> CSE</label>
+              <label><input type="checkbox" value="IT"> IT</label>
+              <label><input type="checkbox" value="AI &amp; DS"> AI &amp; DS</label>
+              <label><input type="checkbox" value="ENTC"> ENTC</label>
+              <label><input type="checkbox" value="Electrical"> Electrical</label>
+              <label><input type="checkbox" value="Mechanical"> Mechanical</label>
+              <label><input type="checkbox" value="Civil"> Civil</label>
+            </div>
+          </details></div>
+        <div><label>Schedule for Class</label>
+          <details class="checklist-dropdown" id="editQuizClassDropdown">
+            <summary id="editQuizClassSummary">All Classes</summary>
+            <div class="checklist-menu" id="editQuizClass">
+              <label><input type="checkbox" value="All Classes" checked> All Classes</label>
+              <label><input type="checkbox" value="FE"> FE</label>
+              <label><input type="checkbox" value="SE"> SE</label>
+              <label><input type="checkbox" value="TE"> TE</label>
+              <label><input type="checkbox" value="BE"> BE</label>
+            </div>
+          </details></div>
+        <div><label for="editQuizStartAt">Quiz Start Date &amp; Time</label>
+          <input id="editQuizStartAt" class="text-input" type="datetime-local">
+          <small class="muted">Blank = open immediately.</small></div>
+        <div><label for="editQuizEndAt">Quiz End Date &amp; Time</label>
+          <input id="editQuizEndAt" class="text-input" type="datetime-local">
+          <small class="muted">Blank = no closing time.</small></div>
+        <div><label for="editQuizAccessCode">Quiz Access Code</label>
+          <input id="editQuizAccessCode" class="text-input code-input" type="text" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
+          <small class="muted">8 letters/numbers. Changing it stops the old code working.</small></div>
+      </div>
+      <label class="agree-row"><input id="editQuizRegenerateCode" type="checkbox">
+        <span>Generate a new random access code instead</span></label>
+      <p id="editQuizError" class="error hidden"></p>
+      <div class="row wrap">
+        <button class="btn primary" type="submit">Save Quiz Changes</button>
+        <button id="cancelEditQuizBtn" class="btn secondary" type="button">Cancel</button>
+      </div>
+    </form>
+    <form id="rescheduleQuizForm" class="hidden" autocomplete="off">
+      <h3>Reschedule Quiz for One Student</h3>
+      <p class="muted">Quiz: <b id="rescheduleQuizTitle"></b><br>
+      Give this one student a personal start/end window. It overrides the normal schedule and Branch/Class for that student only. Leave both date/times blank to keep it open for them at any time.</p>
+      <label class="field-label" for="rescheduleStudent">Student Username (User ID / PRN)</label>
+      <input id="rescheduleStudent" class="text-input" type="text" list="rescheduleStudentList" placeholder="e.g. 2125UCEM2048" required>
+      <datalist id="rescheduleStudentList"></datalist>
+      <div class="config">
+        <div><label for="rescheduleStartAt">New Start Date &amp; Time</label>
+          <input id="rescheduleStartAt" class="text-input" type="datetime-local"></div>
+        <div><label for="rescheduleEndAt">New End Date &amp; Time</label>
+          <input id="rescheduleEndAt" class="text-input" type="datetime-local"></div>
+      </div>
+      <label class="agree-row"><input id="rescheduleAllowRetake" type="checkbox" checked>
+        <span>Allow retake: reset their previous attempt (kept in Admin history, marked reset) so they can attempt once again</span></label>
+      <p id="rescheduleError" class="error hidden"></p>
+      <div class="row wrap">
+        <button class="btn primary" type="submit">Save Reschedule</button>
+        <button id="cancelRescheduleBtn" class="btn secondary" type="button">Cancel</button>
+      </div>
+      <div id="rescheduleList"></div>
+    </form>
     <div id="adminQuizList"></div>
   </section>
 
@@ -512,6 +631,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=5"></script>
-<script src="/js/app.js?v=35"></script>
+<script src="/js/app.js?v=37"></script>
 </body>
 </html>
