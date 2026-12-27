@@ -16,16 +16,6 @@
 </header>
 
 <main class="container">
-  <datalist id="branchOptions">
-    <option value="CSE"></option><option value="IT"></option>
-    <option value="AI &amp; DS"></option><option value="ENTC"></option>
-    <option value="Electrical"></option><option value="Mechanical"></option>
-    <option value="Civil"></option>
-  </datalist>
-  <datalist id="classOptions">
-    <option value="FE"></option><option value="SE"></option>
-    <option value="TE"></option><option value="BE"></option>
-  </datalist>
   <section class="hero hidden" id="heroSection">
     <h1>AI Quiz Generator from Notes</h1>
     <p>The Admin adds notes and publishes a quiz with a unique access code. Students log in, enter the code given by the Admin, and attempt it in Proctored Mode.</p>
@@ -61,9 +51,28 @@
       <label class="field-label" for="signupContact">Contact Number</label>
       <input id="signupContact" class="text-input" type="tel" autocomplete="tel" placeholder="Enter your contact number">
       <label class="field-label" for="signupBranch">Branch</label>
-      <input id="signupBranch" class="text-input" type="text" list="branchOptions" placeholder="e.g. CSE" required>
+      <select id="signupBranch" class="text-input" required>
+        <option value="" disabled selected>Select branch</option>
+        <option value="CSE">CSE</option>
+        <option value="IT">IT</option>
+        <option value="AI &amp; DS">AI &amp; DS</option>
+        <option value="ENTC">ENTC</option>
+        <option value="Electrical">Electrical</option>
+        <option value="Mechanical">Mechanical</option>
+        <option value="Civil">Civil</option>
+        <option value="Other">Other (type manually)</option>
+      </select>
+      <input id="signupBranchOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your branch name">
       <label class="field-label" for="signupClass">Class</label>
-      <input id="signupClass" class="text-input" type="text" list="classOptions" placeholder="e.g. TE" required>
+      <select id="signupClass" class="text-input" required>
+        <option value="" disabled selected>Select class</option>
+        <option value="FE">FE</option>
+        <option value="SE">SE</option>
+        <option value="TE">TE</option>
+        <option value="BE">BE</option>
+        <option value="Other">Other (type manually)</option>
+      </select>
+      <input id="signupClassOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your class name">
       <label class="field-label" for="signupPassword">Password</label>
       <input id="signupPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Create a password (at least 6 characters)" required>
       <p id="signupError" class="error hidden"></p>
@@ -229,9 +238,28 @@
       <label class="field-label" for="editStudentContact">Contact Number</label>
       <input id="editStudentContact" class="text-input" type="tel" placeholder="e.g. 9876543210">
       <label class="field-label" for="editStudentBranch">Branch</label>
-      <input id="editStudentBranch" class="text-input" type="text" list="branchOptions" required>
+      <select id="editStudentBranch" class="text-input" required>
+        <option value="" disabled selected>Select branch</option>
+        <option value="CSE">CSE</option>
+        <option value="IT">IT</option>
+        <option value="AI &amp; DS">AI &amp; DS</option>
+        <option value="ENTC">ENTC</option>
+        <option value="Electrical">Electrical</option>
+        <option value="Mechanical">Mechanical</option>
+        <option value="Civil">Civil</option>
+        <option value="Other">Other (type manually)</option>
+      </select>
+      <input id="editStudentBranchOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your branch name">
       <label class="field-label" for="editStudentClass">Class</label>
-      <input id="editStudentClass" class="text-input" type="text" list="classOptions" required>
+      <select id="editStudentClass" class="text-input" required>
+        <option value="" disabled selected>Select class</option>
+        <option value="FE">FE</option>
+        <option value="SE">SE</option>
+        <option value="TE">TE</option>
+        <option value="BE">BE</option>
+        <option value="Other">Other (type manually)</option>
+      </select>
+      <input id="editStudentClassOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your class name">
       <p id="editStudentError" class="error hidden"></p>
       <button class="btn primary big" type="submit">Save Student Information</button>
       <button id="cancelEditStudentBtn" class="btn secondary big" type="button">Cancel</button>
@@ -247,9 +275,28 @@
       <label class="field-label" for="newStudentContact">Contact Number (optional)</label>
       <input id="newStudentContact" class="text-input" type="tel" placeholder="e.g. 9876543210">
       <label class="field-label" for="newStudentBranch">Branch</label>
-      <input id="newStudentBranch" class="text-input" type="text" list="branchOptions" placeholder="e.g. CSE" required>
+      <select id="newStudentBranch" class="text-input" required>
+        <option value="" disabled selected>Select branch</option>
+        <option value="CSE">CSE</option>
+        <option value="IT">IT</option>
+        <option value="AI &amp; DS">AI &amp; DS</option>
+        <option value="ENTC">ENTC</option>
+        <option value="Electrical">Electrical</option>
+        <option value="Mechanical">Mechanical</option>
+        <option value="Civil">Civil</option>
+        <option value="Other">Other (type manually)</option>
+      </select>
+      <input id="newStudentBranchOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your branch name">
       <label class="field-label" for="newStudentClass">Class</label>
-      <input id="newStudentClass" class="text-input" type="text" list="classOptions" placeholder="e.g. TE" required>
+      <select id="newStudentClass" class="text-input" required>
+        <option value="" disabled selected>Select class</option>
+        <option value="FE">FE</option>
+        <option value="SE">SE</option>
+        <option value="TE">TE</option>
+        <option value="BE">BE</option>
+        <option value="Other">Other (type manually)</option>
+      </select>
+      <input id="newStudentClassOther" class="text-input hidden" type="text" maxlength="60" placeholder="Type your class name">
       <label class="field-label" for="newStudentPassword">Password</label>
       <input id="newStudentPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Set a password (at least 6 characters)" required>
       <p id="createStudentError" class="error hidden"></p>
@@ -331,6 +378,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=19"></script>
+<script src="/js/app.js?v=20"></script>
 </body>
 </html>
