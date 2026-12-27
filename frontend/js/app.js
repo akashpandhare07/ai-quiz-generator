@@ -489,6 +489,18 @@ function cohortText(q) {
   const cls = q.class_name || "All Classes";
   return `For: ${branch} / ${cls}`;
 }
+function scheduleText(q) {
+  const fmt = (v) => new Date(v).toLocaleString();
+  if (q.starts_at && q.ends_at)
+    return `Schedule: ${fmt(q.starts_at)} to ${fmt(q.ends_at)}`;
+  if (q.starts_at) return `Schedule: starts ${fmt(q.starts_at)}`;
+  if (q.ends_at) return `Schedule: open until ${fmt(q.ends_at)}`;
+  return "Schedule: open at any time";
+}
+function scheduleStatusLabel(q) {
+  return { upcoming: "Upcoming", live: "Live now",
+           ended: "Ended", open: "Open" }[q.schedule_status] || "Open";
+}
 function timerText(q) {
   const per = Number(q.timer_per_question || 0);
   if (!per) return "No timer";
@@ -503,24 +515,36 @@ async function loadQuizLists() {
     const meta = (q) =>
       `${esc(q.difficulty)} &middot; ${q.question_count} questions &middot; ` +
       `${timerText(q)} &middot; ` +
-      `Proctored: ${q.proctored ? "On" : "Off"} &middot; ${esc(cohortText(q))}<br>Published ${new Date(q.created_at).toLocaleString()}`;
+      `Proctored: ${q.proctored ? "On" : "Off"} &middot; ${esc(cohortText(q))}<br>` +
+      `${esc(scheduleText(q))} &middot; <b>${esc(scheduleStatusLabel(q))}</b><br>` +
+      `Published ${new Date(q.created_at).toLocaleString()}`;
     if (currentUser.role === "admin") {
       // Only the Admin sees each quiz's access code, to share with students.
       $("adminQuizList").innerHTML = quizzes.length ? quizzes.map((q) =>
         `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
          <div class="quiz-meta">${meta(q)}<br>Quiz Access Code:
          <span class="access-code">${esc(q.access_code || "-")}</span></div></div>
-         <div class="quiz-actions"><span class="role-pill">Live for students</span>
+         <div class="quiz-actions"><span class="role-pill">${esc(scheduleStatusLabel(q))}</span>
          <button class="btn secondary" type="button" data-copy-code="${esc(q.access_code || "")}">Copy Code</button>
          <button class="btn danger" type="button" data-delete-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">Delete Quiz</button></div></div>`).join("")
         : `<p class="muted">No quizzes published yet. Add notes above and generate your first quiz.</p>`;
       bindCopyButtons();
       bindDeleteButtons();
     } else {
-      $("quizList").innerHTML = quizzes.length ? quizzes.map((q) =>
-        `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
-         <div class="quiz-meta">${meta(q)}<br>Access code required &mdash; given by your Admin</div></div>
-         <button class="btn primary" type="button" data-start-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">Start Quiz</button></div>`).join("")
+      $("quizList").innerHTML = quizzes.length ? quizzes.map((q) => {
+        const open = q.is_open !== false &&
+          q.schedule_status !== "upcoming" && q.schedule_status !== "ended";
+        const label = open ? "Start Quiz"
+          : (q.schedule_status === "ended" ? "Ended" : "Upcoming");
+        return `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
+         <div class="quiz-meta">${meta(q)}<br>` +
+          (open ? "Access code required &mdash; given by your Admin"
+                : esc(q.schedule_status === "ended"
+                    ? "This quiz has ended and can no longer be started."
+                    : "This quiz is scheduled. You can start it at the start date/time above.")) +
+         `</div></div>
+         <button class="btn primary" type="button" ${open ? "" : "disabled"} data-start-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">${label}</button></div>`;
+      }).join("")
         : `<p class="muted">No quizzes are available yet. Please ask your Admin to publish a quiz.</p>`;
       document.querySelectorAll("[data-start-quiz]").forEach((btn) => {
         btn.onclick = () => showCodeEntry(btn.dataset.startQuiz, btn.dataset.quizTitle);
@@ -682,6 +706,7 @@ function showInstructions(meta, code) {
   $("instructionsQuizTitle").textContent = meta.title || "Quiz";
   $("instructionsMeta").textContent =
     `${meta.question_count} questions - ${timerText(meta)} - ` +
+    `${scheduleText(meta)} - ` +
     `Proctored Mode: ${meta.proctored ? "On (camera + microphone)" : "Off"}`;
   $("agreeCheckbox").checked = false;
   $("startQuizBtn").disabled = true;
@@ -824,6 +849,18 @@ syncTotalFromPerQuestion();
 $("generateBtn").onclick = async () => {
   // If the Admin last typed the total time, apply it before publishing.
   if (lastTimeField === "totalTime") syncPerQuestionFromTotal();
+  // Optional schedule window: datetime-local is in the Admin's local
+  // time; send ISO 8601 UTC so the server enforces the same instant
+  // for every student. Blank = open immediately / no closing time.
+  const startVal = $("quizStartAt").value, endVal = $("quizEndAt").value;
+  const startsAt = startVal ? new Date(startVal) : null;
+  const endsAt = endVal ? new Date(endVal) : null;
+  if ((startsAt && isNaN(startsAt)) || (endsAt && isNaN(endsAt)) ||
+      (startsAt && endsAt && endsAt <= startsAt)) {
+    showError("Please enter a valid schedule: the quiz end date/time " +
+              "must be after the start date/time.");
+    return;
+  }
   try {
     const published = await api("/api/generate", { method: "POST", body: JSON.stringify({
       notes: $("notes").value, title: $("quizTitleInput").value.trim(), difficulty,
@@ -833,12 +870,15 @@ $("generateBtn").onclick = async () => {
       proctored: $("proctored").value === "1",
       branch: $("quizBranch").value.trim(),
       class_name: $("quizClass").value.trim(),
+      starts_at: startsAt ? startsAt.toISOString() : null,
+      ends_at: endsAt ? endsAt.toISOString() : null,
     })});
     showError("");
     $("publishedMsg").innerHTML =
       `Quiz published successfully: <b>${esc(published.title)}</b> ` +
       `(${published.question_count} questions, ${esc(published.difficulty)}, ` +
-      `${timerText(published)}, ${esc(cohortText(published))}).<br>` +
+      `${timerText(published)}, ${esc(cohortText(published))}, ` +
+      `${esc(scheduleText(published))} - ${esc(scheduleStatusLabel(published))}).<br>` +
       `Quiz Access Code (only you can see this):<br>` +
       `<span class="access-code">${esc(published.access_code)}</span> ` +
       `<button class="btn secondary" type="button" data-copy-code="${esc(published.access_code)}">Copy Code</button><br>` +
