@@ -19,10 +19,20 @@ import database
 from quiz_engine import SAMPLE_NOTES, analyze_notes, evaluate, generate_quiz
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-FRONTEND_DIR = os.path.join(BASE_DIR, "..", "frontend")
+# Absolute, normalised path so the frontend is found no matter which
+# folder the server is started from (project root or backend/).
+FRONTEND_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "frontend"))
 
 app = Flask(__name__)
 database.init_db()
+
+# Fail loudly in the terminal if frontend assets are missing (for example
+# an incomplete download), instead of silently serving an unstyled page.
+for _asset in ("index.html", os.path.join("css", "style.css"),
+               os.path.join("js", "app.js")):
+    if not os.path.isfile(os.path.join(FRONTEND_DIR, _asset)):
+        print(f"WARNING: frontend file missing: frontend/{_asset} "
+              f"(looked in {FRONTEND_DIR})")
 
 
 @app.after_request
@@ -33,10 +43,19 @@ def add_cors(response):
     return response
 
 
-@app.route("/", defaults={"path": "index.html"})
-@app.route("/<path:path>")
-def serve_frontend(path):
-    return send_from_directory(FRONTEND_DIR, path)
+@app.get("/")
+def serve_index():
+    return send_from_directory(FRONTEND_DIR, "index.html")
+
+
+@app.get("/css/<path:filename>")
+def serve_css(filename):
+    return send_from_directory(os.path.join(FRONTEND_DIR, "css"), filename)
+
+
+@app.get("/js/<path:filename>")
+def serve_js(filename):
+    return send_from_directory(os.path.join(FRONTEND_DIR, "js"), filename)
 
 
 @app.get("/api/health")
