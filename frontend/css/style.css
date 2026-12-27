@@ -83,6 +83,15 @@ textarea{resize:vertical}
 .config{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin:20px 0}
 .config label{display:block;font-weight:700;margin-bottom:8px;font-size:14.5px}
 .config small{display:block;margin-top:6px;line-height:1.45}
+.checklist-dropdown{position:relative}
+.checklist-dropdown summary{list-style:none;cursor:pointer;width:100%;padding:13px 14px;border:1.5px solid var(--border);border-radius:11px;background:var(--soft);color:var(--text);font:inherit;box-sizing:border-box}
+.checklist-dropdown summary::-webkit-details-marker{display:none}
+.checklist-dropdown summary::after{content:"\25BE";float:right;color:var(--muted)}
+.checklist-dropdown[open] summary{outline:2px solid var(--accent);border-color:var(--accent);background:var(--card)}
+.checklist-menu{position:absolute;z-index:20;left:0;right:0;top:calc(100% + 6px);max-height:240px;overflow:auto;padding:8px;border:1.5px solid var(--border);border-radius:11px;background:var(--card);box-shadow:0 12px 30px rgba(0,0,0,.18)}
+.config .checklist-menu label{display:flex;align-items:center;gap:10px;margin:0;padding:9px 10px;border-radius:8px;font-weight:600;cursor:pointer}
+.config .checklist-menu label:hover{background:var(--soft)}
+.checklist-menu input{width:17px;height:17px;accent-color:var(--accent)}
 .analysis{background:var(--soft);border:1px solid var(--border);border-radius:12px;padding:16px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;text-align:center}
 .stats b{font-size:24px;display:block;color:var(--accent)}
