@@ -485,10 +485,40 @@ function formatDuration(totalSeconds) {
     : `${total} sec`;
 }
 function cohortText(q) {
-  const branch = q.branch || "All Branches";
-  const cls = q.class_name || "All Classes";
+  const branch = (q.branches && q.branches.length)
+    ? q.branches.join(", ") : (q.branch || "All Branches");
+  const cls = (q.classes && q.classes.length)
+    ? q.classes.join(", ") : (q.class_name || "All Classes");
   return `For: ${branch} / ${cls}`;
 }
+function selectedChecklist(containerId, allLabel) {
+  const checked = [...document.querySelectorAll(
+    `#${containerId} input[type="checkbox"]:checked`)].map((b) => b.value);
+  return checked.includes(allLabel) ? [allLabel] : checked;
+}
+function setupChecklistDropdown(containerId, summaryId, allLabel) {
+  const boxes = [...document.querySelectorAll(
+    `#${containerId} input[type="checkbox"]`)];
+  const allBox = boxes.find((b) => b.value === allLabel);
+  const update = (changed) => {
+    if (changed === allBox && allBox.checked)
+      boxes.forEach((b) => { if (b !== allBox) b.checked = false; });
+    else if (changed && changed !== allBox && changed.checked)
+      allBox.checked = false;
+    if (!boxes.some((b) => b.checked)) allBox.checked = true;
+    const selected = selectedChecklist(containerId, allLabel);
+    $(summaryId).textContent = selected.join(", ");
+  };
+  boxes.forEach((b) => b.addEventListener("change", () => update(b)));
+  update();
+}
+setupChecklistDropdown("quizBranch", "quizBranchSummary", "All Branches");
+setupChecklistDropdown("quizClass", "quizClassSummary", "All Classes");
+document.addEventListener("click", (e) => {
+  document.querySelectorAll(".checklist-dropdown[open]").forEach((d) => {
+    if (!d.contains(e.target)) d.removeAttribute("open");
+  });
+});
 function scheduleText(q) {
   const fmt = (v) => new Date(v).toLocaleString();
   if (q.starts_at && q.ends_at)
@@ -868,8 +898,8 @@ $("generateBtn").onclick = async () => {
       timer_per_question: Math.max(0, Math.min(600, Number($("timer").value) || 0)),
       total_time_seconds: Math.round((Number($("totalTime").value) || 0) * 60),
       proctored: $("proctored").value === "1",
-      branch: $("quizBranch").value.trim(),
-      class_name: $("quizClass").value.trim(),
+      branches: selectedChecklist("quizBranch", "All Branches"),
+      classes: selectedChecklist("quizClass", "All Classes"),
       starts_at: startsAt ? startsAt.toISOString() : null,
       ends_at: endsAt ? endsAt.toISOString() : null,
     })});
