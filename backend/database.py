@@ -19,6 +19,21 @@ DEMO_USERS = (
     ("student", "student123", "student", "Demo Student"),
 )
 
+# Primary Admin account (the demo admin above is kept as a fallback).
+PRIMARY_ADMIN_USERS = (
+    ("akashpandhare8530@gmail.com", "Akash@8530", "admin",
+     "Akash Rajendra Pandhare"),
+)
+
+# Group member student accounts: PRN is the user ID, password is the
+# member's first name followed by @123 (e.g. Akash@123).
+GROUP_MEMBER_USERS = (
+    ("2125UCEM2048", "Akash@123", "student", "Akash Rajendra Pandhare"),
+    ("2125UCEM2049", "Tanmay@123", "student", "Tanmay Manik Masal"),
+    ("2125UCEM2092", "Abhiraj@123", "student", "Abhiraj Sandip Rahane"),
+    ("2125UCEM2035", "Rushikesh@123", "student", "Rushikesh Mothyabhau Pansare"),
+)
+
 
 def _connect():
     conn = sqlite3.connect(DB_PATH)
@@ -75,10 +90,26 @@ def init_db():
                 "SELECT id FROM quizzes WHERE access_code IS NULL OR access_code = ''"):
             conn.execute("UPDATE quizzes SET access_code = ? WHERE id = ?",
                          (_new_access_code(conn), row["id"]))
+        # INSERT OR IGNORE keeps seeding idempotent: restarting the
+        # server never duplicates accounts or resets their passwords.
         for username, password, role, display_name in DEMO_USERS:
             conn.execute(
                 "INSERT OR IGNORE INTO users (username, password_hash, role, display_name)"
                 " VALUES (?, ?, ?, ?)",
+                (username, generate_password_hash(password), role, display_name),
+            )
+        # The primary Admin and group members are upserted so their
+        # user IDs and passwords are always in place, even on a
+        # database seeded by an earlier version.
+        for username, password, role, display_name in (
+                PRIMARY_ADMIN_USERS + GROUP_MEMBER_USERS):
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, display_name)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(username) DO UPDATE SET"
+                " password_hash = excluded.password_hash,"
+                " role = excluded.role,"
+                " display_name = excluded.display_name",
                 (username, generate_password_hash(password), role, display_name),
             )
 
@@ -87,7 +118,10 @@ def verify_user(username, password):
     """Return the public user dict if the credentials are correct."""
     with _connect() as conn:
         row = conn.execute(
-            "SELECT username, password_hash, role, display_name FROM users WHERE username = ?",
+            # COLLATE NOCASE so a PRN typed in any case (2125UCEM2048
+            # or 2125ucem2048) matches the stored user ID.
+            "SELECT username, password_hash, role, display_name FROM users"
+            " WHERE username = ? COLLATE NOCASE",
             (username,),
         ).fetchone()
     if not row or not check_password_hash(row["password_hash"], password):
