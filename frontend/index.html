@@ -77,7 +77,7 @@
   <section id="studentSection" class="card hidden">
     <div class="row space"><h2>Available Quizzes</h2>
       <button id="refreshQuizzesBtn" class="btn secondary" type="button">Refresh</button></div>
-    <p class="muted">Choose a quiz published by your Admin. Before starting, you must enter the quiz access code given by your Admin. Proctored Mode settings are fixed by the Admin.</p>
+    <p class="muted">Choose a quiz published by your Admin. Scheduled quizzes show their start and end date/time and can be started only during that window. Before starting, you must enter the quiz access code given by your Admin. Proctored Mode settings are fixed by the Admin.</p>
     <div id="quizList"></div>
   </section>
 
@@ -155,6 +155,12 @@
       <div><label for="quizClass">Schedule for Class</label>
         <input id="quizClass" class="text-input" type="text" list="classOptions" value="All Classes">
         <small class="muted">Only students of this class will see the quiz. Use All Classes for everyone.</small></div>
+      <div><label for="quizStartAt">Quiz Start Date &amp; Time</label>
+        <input id="quizStartAt" class="text-input" type="datetime-local">
+        <small class="muted">Optional. Students can start only from this date/time. Leave blank to open immediately.</small></div>
+      <div><label for="quizEndAt">Quiz End Date &amp; Time</label>
+        <input id="quizEndAt" class="text-input" type="datetime-local">
+        <small class="muted">Optional. Students cannot start after this date/time. Leave blank for no closing time.</small></div>
       <div><label>Proctored Mode</label>
         <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
     </div>
@@ -276,6 +282,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=13"></script>
+<script src="/js/app.js?v=14"></script>
 </body>
 </html>
