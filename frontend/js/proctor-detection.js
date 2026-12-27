@@ -9,19 +9,66 @@
   // obs: { faceCount: number|null, personCount: number|null,
   //        phoneDetected: boolean }
   // null counts mean that detector is unavailable, so that check is skipped.
-  function evaluateFrame(obs) {
+  function evaluateFrame(obs, options) {
     obs = obs || {};
-    if (obs.phoneDetected) {
+    // options = Admin-selected checks; null/undefined = all (legacy).
+    var on = function (name) {
+      return !options || options.indexOf(name) !== -1;
+    };
+    if (on("phone_detection") && obs.phoneDetected) {
       return { type: "phone", reason: "Mobile phone detected in camera" };
     }
-    if ((obs.faceCount != null && obs.faceCount > 1) ||
-        (obs.personCount != null && obs.personCount > 1)) {
+    if (on("second_person") &&
+        ((obs.faceCount != null && obs.faceCount > 1) ||
+         (obs.personCount != null && obs.personCount > 1))) {
       return { type: "second-person", reason: "Second person detected in camera" };
     }
-    if (obs.faceCount != null && obs.faceCount === 0) {
+    if (on("no_face") && obs.faceCount != null && obs.faceCount === 0) {
       return { type: "no-face", reason: "No face detected in camera" };
     }
+    if (on("look_away") && obs.lookAway) {
+      return { type: "look-away", reason: "Looking away from the screen detected" };
+    }
+    if (on("low_light") && obs.brightness != null && obs.brightness < 35) {
+      return { type: "low-light",
+               reason: "Camera image is too dark (low light). Please improve the lighting" };
+    }
     return null;
+  }
+
+  // Approximate head turn from BlazeFace landmarks:
+  // [rightEye, leftEye, nose, mouth, rightEar, leftEar] (image x,y).
+  // Nose far from the eye midpoint (relative to eye distance) means
+  // the head is turned sideways; nose close to the mouth line
+  // relative to eye-nose distance suggests looking down. This is an
+  // estimate, so app.js requires a streak before warning.
+  function headTurned(landmarks) {
+    if (!landmarks || landmarks.length < 4) return false;
+    var pt = function (p) {
+      return Array.isArray(p) ? p : [p.x, p.y];
+    };
+    var re = pt(landmarks[0]), le = pt(landmarks[1]);
+    var nose = pt(landmarks[2]), mouth = pt(landmarks[3]);
+    var eyeDist = Math.hypot(le[0] - re[0], le[1] - re[1]);
+    if (!eyeDist) return false;
+    var midX = (re[0] + le[0]) / 2;
+    var yaw = Math.abs(nose[0] - midX) / eyeDist;
+    var eyeY = (re[1] + le[1]) / 2;
+    var noseDrop = (nose[1] - eyeY) / eyeDist;
+    var mouthDrop = (mouth[1] - nose[1]) / eyeDist;
+    return yaw > 0.55 || (noseDrop > 1.15 && mouthDrop < 0.35);
+  }
+
+  // Mean brightness (0-255) of sampled RGBA pixels.
+  function frameBrightness(data) {
+    if (!data || !data.length) return null;
+    var total = 0, count = 0;
+    for (var i = 0; i < data.length; i += 16) {
+      total += 0.299 * data[i] + 0.587 * data[i + 1] +
+               0.114 * data[i + 2];
+      count++;
+    }
+    return count ? total / count : null;
   }
 
   // Turns per-frame issues into warnings without spamming: an issue
@@ -132,7 +179,8 @@
   }
 
   var api = { evaluateFrame: evaluateFrame, IssueTracker: IssueTracker,
-              summarizePredictions: summarizePredictions,
+              summarizePredictions: summarizePredictions, headTurned: headTurned,
+              frameBrightness: frameBrightness,
               LoudAudioMonitor: LoudAudioMonitor, audioLevel: audioLevel };
   global.ProctorDetection = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

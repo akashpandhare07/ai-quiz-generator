@@ -11,7 +11,8 @@ let timerId = null, secondsLeft = 0, startedAt = 0, lastResult = null;
 let quizSubmitted = false, autoSubmitRetryTimer = null;
 let questionSecondsLeft = [], lastTickAt = 0;
 let currentUser = null, loginRole = "admin", pendingQuiz = null;
-let quizSettings = { timer_per_question: 0, proctored: true, allow_previous: false };
+let quizSettings = { timer_per_question: 0, proctored: true,
+  proctor_options: null, allow_previous: false };
 let expiredQuestions = new Set();
 const LOUD_THRESHOLD = 0.035;
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
@@ -87,8 +88,89 @@ document.querySelectorAll('input[type="password"]').forEach((input) => {
 // recording: ONE camera snapshot is captured and sent to the Admin as
 // photo proof only at the moment invalid activity gives a warning.
 const MAX_WARNINGS = 3;
+// Admin proctoring checklist: only selected checks are enforced.
+const PROCTOR_OPTION_LABELS = {
+  camera: "Camera", microphone: "Microphone",
+  phone_detection: "Mobile phone detection",
+  second_person: "Second person detection",
+  no_face: "No face detection", look_away: "Look away detection",
+  low_light: "Low light warning", loud_audio: "Loud audio warning",
+  tab_switch: "Tab switch warning", multiple_tabs: "Multiple tabs",
+  fullscreen: "Fullscreen", copy_paste: "Copy/paste blocked",
+  screenshot: "Screenshot shortcut", headphones: "Headphones (best effort)",
+};
+const ALL_PROCTOR_OPTIONS = Object.keys(PROCTOR_OPTION_LABELS);
+function normalizeProctorOptions(options) {
+  if (!Array.isArray(options)) return [...ALL_PROCTOR_OPTIONS];
+  const selected = ALL_PROCTOR_OPTIONS.filter((o) => options.includes(o));
+  if (selected.some((o) => ["phone_detection", "second_person",
+      "no_face", "look_away", "low_light"].includes(o)) &&
+      !selected.includes("camera"))
+    selected.unshift("camera");
+  if (selected.includes("loud_audio") && !selected.includes("microphone"))
+    selected.splice(selected.includes("camera") ? 1 : 0, 0, "microphone");
+  return selected;
+}
+function proctorOptionsText(q) {
+  if (!q.proctored) return "Off";
+  const options = normalizeProctorOptions(q.proctor_options);
+  return options.length === ALL_PROCTOR_OPTIONS.length
+    ? "On (all checks)"
+    : "On (" + options.map((o) => PROCTOR_OPTION_LABELS[o]).join(", ") + ")";
+}
+function getChecklistProctorOptions(prefix) {
+  return normalizeProctorOptions(
+    [...document.querySelectorAll(`.${prefix}-proctor-option:checked`)]
+      .map((b) => b.value));
+}
+function setChecklistProctorOptions(prefix, options) {
+  const selected = normalizeProctorOptions(options);
+  const boxes = [...document.querySelectorAll(`.${prefix}-proctor-option`)];
+  boxes.forEach((b) => { b.checked = selected.includes(b.value); });
+  const selectAll = $(`${prefix}ProctorSelectAll`);
+  if (selectAll) {
+    const checked = boxes.filter((b) => b.checked).length;
+    selectAll.checked = checked === boxes.length;
+    selectAll.indeterminate = checked > 0 && checked < boxes.length;
+  }
+}
+// Ticking a detection check ticks Camera; loud audio ticks
+// Microphone. Unticking Camera/Microphone unticks its dependents.
+function wireProctorChecklist(prefix) {
+  const boxes = [...document.querySelectorAll(`.${prefix}-proctor-option`)];
+  if (!boxes.length) return;
+  const byValue = Object.fromEntries(boxes.map((b) => [b.value, b]));
+  const selectAll = $(`${prefix}ProctorSelectAll`);
+  const syncSelectAll = () => {
+    if (!selectAll) return;
+    const checked = boxes.filter((b) => b.checked).length;
+    selectAll.checked = checked === boxes.length;
+    selectAll.indeterminate = checked > 0 && checked < boxes.length;
+  };
+  if (selectAll) selectAll.addEventListener("change", () => {
+    boxes.forEach((b) => { b.checked = selectAll.checked; });
+    syncSelectAll();
+  });
+  boxes.forEach((box) => box.addEventListener("change", () => {
+    if (box.checked && ["phone_detection", "second_person",
+        "no_face", "look_away", "low_light"].includes(box.value))
+      byValue.camera.checked = true;
+    if (box.checked && box.value === "loud_audio")
+      byValue.microphone.checked = true;
+    if (!box.checked && box.value === "camera")
+      ["phone_detection", "second_person", "no_face", "look_away",
+       "low_light"].forEach((v) => { byValue[v].checked = false; });
+    if (!box.checked && box.value === "microphone")
+      byValue.loud_audio.checked = false;
+    syncSelectAll();
+  }));
+  syncSelectAll();
+}
+wireProctorChecklist("create");
+wireProctorChecklist("edit");
 const proctor = {
   enabled: false, active: false, warnings: 0, away: false,
+  options: [...ALL_PROCTOR_OPTIONS],
   stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
   watchdogTimer: null,
   detectTimer: null, detecting: false, faceDetector: null, cocoModel: null,
@@ -98,7 +180,8 @@ const proctor = {
   tracker: window.ProctorDetection
     ? new window.ProctorDetection.IssueTracker({
         requiredStreak: 2, cooldownMs: 15000, windowMs: 6000,
-        requiredStreaks: { phone: 1, "second-person": 2, "no-face": 3 },
+        requiredStreaks: { phone: 1, "second-person": 2, "no-face": 3,
+          "look-away": 4, "low-light": 5 },
         cooldowns: { phone: 10000 },
       })
     : null,
@@ -164,8 +247,25 @@ function reportWarningProof(reason, type) {
   }).catch(() => { /* proof upload must never break the quiz */ });
   pendingWarningUploads.push(upload);
 }
+function hasProctorOption(option) {
+  return proctor.enabled && proctor.options.includes(option);
+}
+const WARNING_OPTION = {
+  phone: "phone_detection", "second-person": "second_person",
+  "no-face": "no_face", "loud-audio": "loud_audio",
+  "tab-switch": "tab_switch", "window-blur": "tab_switch",
+  "fullscreen-exit": "fullscreen", "look-away": "look_away",
+  "low-light": "low_light", "multiple-tabs": "multiple_tabs",
+  screenshot: "screenshot", headphones: "headphones",
+};
 function addWarning(reason, type) {
   if (!proctor.active || proctor.autoSubmitted) return;
+  // Central guard: an unselected check can never warn.
+  let option = WARNING_OPTION[type];
+  if (!option && String(type || "").startsWith("camera")) option = "camera";
+  if (!option && String(type || "").startsWith("microphone"))
+    option = "microphone";
+  if (option && !hasProctorOption(option)) return;
   proctor.warnings++;
   // Proof upload / UI updates must never block the auto-submit below.
   try { reportWarningProof(reason, type); } catch { /* proof is best-effort */ }
@@ -186,7 +286,7 @@ function addWarning(reason, type) {
   }
 }
 function blockAction(e) {
-  if (!proctor.active) return;
+  if (!proctor.active || !hasProctorOption("copy_paste")) return;
   e.preventDefault();
   showProctorNotice("Copy, paste and right-click are disabled in Proctored Mode.");
 }
@@ -195,7 +295,7 @@ document.addEventListener("copy", blockAction);
 document.addEventListener("cut", blockAction);
 document.addEventListener("paste", blockAction);
 document.addEventListener("keydown", (e) => {
-  if (!proctor.active) return;
+  if (!proctor.active || !hasProctorOption("copy_paste")) return;
   if ((e.ctrlKey || e.metaKey) && ["c", "v", "x", "u", "p"].includes(e.key.toLowerCase())) {
     blockAction(e);
   }
@@ -210,65 +310,104 @@ document.addEventListener("visibilitychange", () => {
         proctor.warnings >= MAX_WARNINGS) submitQuiz();
     return;
   }
-  if (!proctor.active) return;
+  if (!proctor.active || !hasProctorOption("tab_switch")) return;
   if (!proctor.away) { proctor.away = true; addWarning("Tab switch detected", "tab-switch"); }
 });
 window.addEventListener("blur", () => {
-  if (!proctor.active || proctor.away) return;
+  if (!proctor.active || proctor.away ||
+      !hasProctorOption("tab_switch")) return;
   proctor.away = true;
   addWarning("Quiz window lost focus", "window-blur");
 });
 window.addEventListener("focus", () => { proctor.away = false; });
 document.addEventListener("fullscreenchange", () => {
-  if (!proctor.active) return;
+  if (!proctor.active || !hasProctorOption("fullscreen")) return;
   if (!document.fullscreenElement) addWarning("Fullscreen was exited", "fullscreen-exit");
 });
 
 async function startCameraMic() {
+  const needCamera = hasProctorOption("camera");
+  const needMic = hasProctorOption("microphone");
+  const needDetection = ["phone_detection", "second_person", "no_face",
+    "look_away", "low_light"].some(hasProctorOption);
+  $("cameraPreview").classList.toggle("hidden", !needCamera);
+  if (!needCamera) $("cameraStatus").textContent = "Camera: not required";
+  if (!needMic) {
+    $("micStatus").textContent = "Microphone: not required";
+    $("audioStatus").textContent = "Audio: not required";
+  }
+  if (!needDetection)
+    $("detectionStatus").textContent = "AI proctoring: detection not selected";
+  if (!needCamera && !needMic) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    $("cameraStatus").textContent = "Camera: not available in this browser";
-    $("micStatus").textContent = "Microphone: not available in this browser";
-    $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
-    addWarning("Camera and microphone are not available", "camera-unavailable");
+    if (needCamera) {
+      $("cameraStatus").textContent = "Camera: not available in this browser";
+      addWarning("Camera is not available", "camera-unavailable");
+    }
+    if (needMic) {
+      $("micStatus").textContent = "Microphone: not available in this browser";
+      addWarning("Microphone is not available", "microphone-unavailable");
+    }
+    if (needDetection)
+      $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
     return;
   }
-  try {
-    proctor.stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
-      // Auto-gain ON boosts quiet speech so loud talking is actually
-      // measurable; echo/noise processing stays off so the voice is
-      // not filtered away before it reaches the analyser.
-      audio: { echoCancellation: false, noiseSuppression: false,
-               autoGainControl: true } });
-  } catch {
-    $("cameraStatus").textContent = "Camera: access denied / off";
-    $("micStatus").textContent = "Microphone: access denied / off";
-    $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
-    addWarning("Camera/microphone access was denied or the devices are off", "camera-denied");
-    return;
+  // Request each selected device separately: denying the microphone
+  // must not kill a selected camera check, and vice versa.
+  const stream = new MediaStream();
+  if (needCamera) {
+    try {
+      const cam = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 },
+                 height: { ideal: 720 } } });
+      cam.getVideoTracks().forEach((t) => stream.addTrack(t));
+    } catch {
+      $("cameraStatus").textContent = "Camera: access denied / off";
+      addWarning("Camera access was denied or the camera is off",
+                 "camera-denied");
+    }
   }
+  if (needMic) {
+    try {
+      const mic = await navigator.mediaDevices.getUserMedia({
+        // Auto-gain ON boosts quiet speech so loud talking is
+        // measurable; echo/noise processing off so voice is not
+        // filtered away before the analyser.
+        audio: { echoCancellation: false, noiseSuppression: false,
+                 autoGainControl: true } });
+      mic.getAudioTracks().forEach((t) => stream.addTrack(t));
+    } catch {
+      $("micStatus").textContent = "Microphone: access denied / off";
+      addWarning("Microphone access was denied or the microphone is off",
+                 "microphone-denied");
+    }
+  }
+  proctor.stream = stream;
   if (!proctor.active) { stopCameraMic(); return; }
-  const video = $("cameraPreview");
-  video.srcObject = proctor.stream;
-  const vTrack = proctor.stream.getVideoTracks()[0];
-  const aTrack = proctor.stream.getAudioTracks()[0];
-  $("cameraStatus").textContent = vTrack ? "Camera: On" : "Camera: not found";
-  $("micStatus").textContent = aTrack ? "Microphone: On" : "Microphone: not found";
-  if (!vTrack) addWarning("Camera was not found", "camera-off");
-  if (!aTrack) addWarning("Microphone was not found", "microphone-off");
-  if (vTrack) {
-    vTrack.onended = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off", "camera-off"); };
-    vTrack.onmute = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off", "camera-off"); };
-    vTrack.onunmute = () => { $("cameraStatus").textContent = "Camera: On"; };
+  const vTrack = stream.getVideoTracks()[0];
+  const aTrack = stream.getAudioTracks()[0];
+  if (needCamera) {
+    $("cameraPreview").srcObject = stream;
+    $("cameraStatus").textContent = vTrack ? "Camera: On" : "Camera: not found";
+    if (vTrack) {
+      vTrack.onended = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off", "camera-off"); };
+      vTrack.onmute = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off", "camera-off"); };
+      vTrack.onunmute = () => { $("cameraStatus").textContent = "Camera: On"; };
+    }
   }
-  if (aTrack) {
-    aTrack.onended = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off", "microphone-off"); };
-    aTrack.onmute = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off", "microphone-off"); };
-    aTrack.onunmute = () => { $("micStatus").textContent = "Microphone: On"; };
-    startMicLevel(proctor.stream);
+  if (needMic) {
+    $("micStatus").textContent = aTrack ? "Microphone: On" : "Microphone: not found";
+    if (aTrack) {
+      aTrack.onended = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off", "microphone-off"); };
+      aTrack.onmute = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off", "microphone-off"); };
+      aTrack.onunmute = () => { $("micStatus").textContent = "Microphone: On"; };
+      startMicLevel(stream);
+    }
   }
-  if (vTrack) setupDetection();
-  else $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
+  if (needDetection && vTrack) setupDetection();
+  else if (needDetection)
+    $("detectionStatus").textContent = "AI proctoring: no camera, detection off";
+  if (hasProctorOption("headphones")) startHeadphoneCheck();
 }
 function ensureAudioContext() {
   try {
@@ -319,7 +458,10 @@ function startMicLevel(stream) {
       $("micLevelBar").style.width = `${Math.min(100, peak * 200)}%`;
       $("micLevelBar").style.background =
         level > LOUD_THRESHOLD ? "var(--bad)" : "var(--ok)";
-      if (proctor.active && proctor.loudMonitor) {
+      if (proctor.active && !hasProctorOption("loud_audio")) {
+        $("audioStatus").textContent =
+          "Audio: microphone on (loud-audio warning not selected)";
+      } else if (proctor.active && proctor.loudMonitor) {
         const issue = proctor.loudMonitor.observe(level);
         const pct = Math.round(level * 100);
         if (issue) {
@@ -419,13 +561,17 @@ async function setupDetection() {
   }
   // Partial load (e.g. faces only, phone model still missing): start
   // watching now and keep retrying the missing model in background.
-  if (!proctor.cocoModel) {
+  if (!proctor.cocoModel && (hasProctorOption("phone_detection") ||
+      hasProctorOption("second_person"))) {
     clearTimeout(proctor.detectRetryTimer);
     proctor.detectRetryTimer = setTimeout(() => {
       if (proctor.active) setupDetection();
     }, 8000);
   }
-  status("AI proctoring: watching for second person, mobile phone and no face");
+  const watching = ["phone_detection", "second_person", "no_face",
+    "look_away", "low_light"].filter(hasProctorOption)
+    .map((o) => PROCTOR_OPTION_LABELS[o].toLowerCase()).join(", ");
+  status(`AI proctoring: watching - ${watching}`);
   clearInterval(proctor.detectTimer);
   proctor.detectTimer = setInterval(runDetection, 600);
   runDetection();
@@ -450,6 +596,14 @@ async function runDetection() {
   try {
     const frame = detectionFrame(video);
     let faceCount = null, personCount = null, phoneDetected = false, phoneScore = 0;
+    let lookAway = false, brightness = null;
+    if (hasProctorOption("low_light")) {
+      try {
+        const ctx = frame.getContext("2d");
+        brightness = window.ProctorDetection.frameBrightness(
+          ctx.getImageData(0, 0, frame.width, frame.height).data);
+      } catch { brightness = null; }
+    }
     const faceCounts = [];
     if (proctor.faceDetector) {
       try { faceCounts.push((await proctor.faceDetector.detect(frame)).length); }
@@ -457,7 +611,11 @@ async function runDetection() {
     }
     if (proctor.blazeModel) {
       try {
-        faceCounts.push((await proctor.blazeModel.estimateFaces(frame, false)).length);
+        const faces = await proctor.blazeModel.estimateFaces(frame, false);
+        faceCounts.push(faces.length);
+        if (hasProctorOption("look_away") && faces.length === 1 &&
+            faces[0].landmarks)
+          lookAway = window.ProctorDetection.headTurned(faces[0].landmarks);
       } catch { /* keep native count */ }
     }
     if (faceCounts.length) faceCount = Math.max(...faceCounts);
@@ -469,7 +627,9 @@ async function runDetection() {
       } catch { personCount = null; }
     }
     if (!proctor.active) return;
-    const issue = window.ProctorDetection.evaluateFrame({ faceCount, personCount, phoneDetected });
+    const issue = window.ProctorDetection.evaluateFrame(
+      { faceCount, personCount, phoneDetected, lookAway, brightness },
+      proctor.options);
     const counts =
       `${faceCount == null ? "?" : faceCount} face(s), ` +
       `${personCount == null ? "?" : personCount} person(s) in camera`;
@@ -503,8 +663,114 @@ function stopCameraMic() {
   $("cameraPreview").srcObject = null;
   $("micLevelBar").style.width = "0";
 }
+// Screenshot shortcuts (best effort): browsers cannot detect every
+// OS screenshot (or a photo taken with another phone), but common
+// keyboard shortcuts can be caught. PrintScreen fires on keyup in
+// most browsers; the clipboard is cleared where allowed.
+let lastScreenshotWarnAt = 0;
+function screenshotShortcut(e) {
+  if (!proctor.active || !hasProctorOption("screenshot")) return;
+  const key = (e.key || "").toLowerCase();
+  const combo = key === "printscreen" ||
+    ((e.metaKey || e.ctrlKey) && e.shiftKey &&
+     ["3", "4", "5", "s"].includes(key));
+  if (!combo) return;
+  e.preventDefault();
+  const now = Date.now();
+  if (now - lastScreenshotWarnAt < 5000) return;
+  lastScreenshotWarnAt = now;
+  try { navigator.clipboard.writeText("").catch(() => {}); } catch { /* ignore */ }
+  addWarning("Screenshot shortcut detected", "screenshot");
+}
+document.addEventListener("keydown", screenshotShortcut);
+document.addEventListener("keyup", screenshotShortcut);
+
+// Multiple tabs: BroadcastChannel + localStorage heartbeat. Another
+// tab of this browser starting/opening the same quiz warns in both.
+// (A different browser/device cannot be detected this way.)
+const proctorTabId = Math.random().toString(36).slice(2);
+let proctorChannel = null, proctorTabTimer = null, lastMultiTabWarnAt = 0;
+function warnMultipleTabs() {
+  const now = Date.now();
+  if (now - lastMultiTabWarnAt < 15000) return;
+  lastMultiTabWarnAt = now;
+  addWarning("Quiz is open in multiple tabs", "multiple-tabs");
+}
+function startMultipleTabCheck() {
+  if (!hasProctorOption("multiple_tabs") || !quiz) return;
+  const key = `aiQuizActiveTab:${quiz.quiz_id}`;
+  const beat = () => {
+    try {
+      const other = JSON.parse(localStorage.getItem(key) || "null");
+      if (other && other.id !== proctorTabId &&
+          Date.now() - other.at < 4000) warnMultipleTabs();
+      localStorage.setItem(key, JSON.stringify(
+        { id: proctorTabId, at: Date.now() }));
+    } catch { /* storage unavailable: BroadcastChannel still works */ }
+  };
+  beat();
+  proctorTabTimer = setInterval(beat, 2000);
+  try {
+    proctorChannel = new BroadcastChannel("ai-quiz-proctor");
+    proctorChannel.onmessage = (e) => {
+      if (e.data && e.data.quiz_id === quiz.quiz_id &&
+          e.data.id !== proctorTabId) {
+        warnMultipleTabs();
+        proctorChannel.postMessage(
+          { quiz_id: quiz.quiz_id, id: proctorTabId, reply: true });
+      }
+    };
+    proctorChannel.postMessage({ quiz_id: quiz.quiz_id, id: proctorTabId });
+  } catch { /* BroadcastChannel unsupported: heartbeat above covers it */ }
+}
+function stopMultipleTabCheck() {
+  clearInterval(proctorTabTimer); proctorTabTimer = null;
+  if (proctorChannel) { proctorChannel.close(); proctorChannel = null; }
+  try {
+    if (quiz) {
+      const key = `aiQuizActiveTab:${quiz.quiz_id}`;
+      const other = JSON.parse(localStorage.getItem(key) || "null");
+      if (other && other.id === proctorTabId) localStorage.removeItem(key);
+    }
+  } catch { /* ignore */ }
+}
+
+// Headphones (best effort): browsers cannot tell whether headphones
+// are being worn. We can only notice a headphone/headset/earbud
+// audio device that the browser exposes by name (labels usually
+// appear only after microphone permission). Wired headphones with a
+// generic name will not be detected - the status line says so.
+let headphoneTimer = null, lastHeadphoneWarnAt = 0;
+async function checkHeadphones() {
+  if (!proctor.active || !hasProctorOption("headphones")) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const found = devices.find((d) =>
+      /headphone|headset|earbud|earphone|airpods|buds/i.test(d.label || ""));
+    if (found) {
+      const now = Date.now();
+      if (now - lastHeadphoneWarnAt >= 30000) {
+        lastHeadphoneWarnAt = now;
+        addWarning("Headphone/headset device detected", "headphones");
+      }
+    }
+  } catch { /* device list unavailable */ }
+}
+function startHeadphoneCheck() {
+  checkHeadphones();
+  clearInterval(headphoneTimer);
+  headphoneTimer = setInterval(checkHeadphones, 10000);
+  if (navigator.mediaDevices)
+    navigator.mediaDevices.ondevicechange = checkHeadphones;
+}
+function stopHeadphoneCheck() {
+  clearInterval(headphoneTimer); headphoneTimer = null;
+  if (navigator.mediaDevices) navigator.mediaDevices.ondevicechange = null;
+}
+
 async function startProctor() {
   proctor.enabled = !!quizSettings.proctored;
+  proctor.options = normalizeProctorOptions(quizSettings.proctor_options);
   proctor.warnings = 0; proctor.away = false; proctor.autoSubmitted = false;
   $("proctorWarning").classList.add("hidden");
   $("proctorBar").classList.toggle("hidden", !proctor.enabled);
@@ -520,23 +786,38 @@ async function startProctor() {
         proctor.warnings >= MAX_WARNINGS) submitQuiz();
   }, 1000);
   updateProctorUI();
-  $("cameraStatus").textContent = "Camera: starting...";
-  $("micStatus").textContent = "Microphone: starting...";
-  $("detectionStatus").textContent = "AI proctoring: starting detection...";
-  $("audioStatus").textContent = "Audio: listening for loud sound...";
-  try {
-    await document.documentElement.requestFullscreen();
-  } catch {
-    showProctorNotice("Fullscreen could not be started. Please keep this tab in focus during the quiz.");
+  $("cameraStatus").textContent = hasProctorOption("camera")
+    ? "Camera: starting..." : "Camera: not required";
+  $("micStatus").textContent = hasProctorOption("microphone")
+    ? "Microphone: starting..." : "Microphone: not required";
+  $("detectionStatus").textContent =
+    ["phone_detection", "second_person", "no_face", "look_away",
+     "low_light"].some(hasProctorOption)
+      ? "AI proctoring: starting detection..."
+      : "AI proctoring: detection not selected";
+  $("audioStatus").textContent = hasProctorOption("loud_audio")
+    ? "Audio: listening for loud sound..." : "Audio: not required";
+  if (hasProctorOption("fullscreen")) {
+    try {
+      await document.documentElement.requestFullscreen();
+    } catch {
+      showProctorNotice("Fullscreen could not be started. Please keep this tab in focus during the quiz.");
+    }
   }
+  startMultipleTabCheck();
   startCameraMic();
+  if (hasProctorOption("headphones") && !hasProctorOption("camera") &&
+      !hasProctorOption("microphone")) startHeadphoneCheck();
 }
 function stopProctor() {
   const wasActive = proctor.active;
   proctor.active = false;
+  stopMultipleTabCheck();
+  stopHeadphoneCheck();
   stopCameraMic();
   $("quizSection").classList.remove("proctored");
-  if (wasActive && document.fullscreenElement && document.exitFullscreen) {
+  if (wasActive && hasProctorOption("fullscreen") &&
+      document.fullscreenElement && document.exitFullscreen) {
     document.exitFullscreen().catch(() => {});
   }
 }
@@ -1090,6 +1371,7 @@ function setupChecklistDropdown(containerId, summaryId, allLabel) {
   const boxes = [...document.querySelectorAll(
     `#${containerId} input[type="checkbox"]`)];
   const allBox = boxes.find((b) => b.value === allLabel);
+  if (!allBox) return;
   const update = (changed) => {
     if (changed === allBox && allBox.checked)
       boxes.forEach((b) => { if (b !== allBox) b.checked = false; });
@@ -1104,6 +1386,26 @@ function setupChecklistDropdown(containerId, summaryId, allLabel) {
 }
 setupChecklistDropdown("quizBranch", "quizBranchSummary", "All Branches");
 setupChecklistDropdown("quizClass", "quizClassSummary", "All Classes");
+setupChecklistDropdown("editQuizBranch", "editQuizBranchSummary", "All Branches");
+setupChecklistDropdown("editQuizClass", "editQuizClassSummary", "All Classes");
+function setChecklist(containerId, summaryId, allLabel, values) {
+  const selected = (values && values.length) ? values : [allLabel];
+  document.querySelectorAll(`#${containerId} input[type="checkbox"]`)
+    .forEach((b) => { b.checked = selected.includes(b.value); });
+  $(summaryId).textContent = selectedChecklist(containerId, allLabel).join(", ");
+}
+// datetime-local <-> ISO helpers for Edit Quiz / Reschedule forms.
+function toLocalInputValue(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function fromLocalInputValue(value) {
+  return value ? new Date(value).toISOString() : null;
+}
 document.addEventListener("click", (e) => {
   document.querySelectorAll(".checklist-dropdown[open]").forEach((d) => {
     if (!d.contains(e.target)) d.removeAttribute("open");
@@ -1135,10 +1437,12 @@ async function loadQuizLists() {
     const meta = (q) =>
       `${esc(q.difficulty)} &middot; ${q.question_count} questions &middot; ` +
       `${timerText(q)} &middot; Previous: ${q.allow_previous ? "Allowed" : "Not allowed"} &middot; ` +
-      `Proctored: ${q.proctored ? "On" : "Off"} &middot; ${esc(cohortText(q))}<br>` +
+      `Proctored: ${esc(proctorOptionsText(q))} &middot; ${esc(cohortText(q))}<br>` +
       `${esc(scheduleText(q))} &middot; <b>${esc(scheduleStatusLabel(q))}</b><br>` +
       `Published ${new Date(q.created_at).toLocaleString()}`;
     if (currentUser.role === "admin") {
+      window._adminQuizzesById = Object.fromEntries(
+        quizzes.map((q) => [q.quiz_id, q]));
       // Only the Admin sees each quiz's access code, to share with students.
       $("adminQuizList").innerHTML = quizzes.length ? quizzes.map((q) =>
         `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
@@ -1146,10 +1450,14 @@ async function loadQuizLists() {
          <span class="access-code">${esc(q.access_code || "-")}</span></div></div>
          <div class="quiz-actions"><span class="role-pill">${esc(scheduleStatusLabel(q))}</span>
          <button class="btn secondary" type="button" data-copy-code="${esc(q.access_code || "")}">Copy Code</button>
+         <button class="btn secondary" type="button" data-edit-quiz="${esc(q.quiz_id)}">Edit Quiz</button>
+         <button class="btn secondary" type="button" data-reschedule-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">Reschedule for Student</button>
          <button class="btn danger" type="button" data-delete-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">Delete Quiz</button></div></div>`).join("")
         : `<p class="muted">No quizzes published yet. Add notes above and generate your first quiz.</p>`;
       bindCopyButtons();
       bindDeleteButtons();
+      bindEditQuizButtons();
+      bindRescheduleButtons($("adminQuizList"));
     } else {
       $("quizList").innerHTML = quizzes.length ? quizzes.map((q) => {
         // One attempt only: a submitted quiz can never be restarted.
@@ -1165,7 +1473,10 @@ async function loadQuizLists() {
             ? `<b>Quiz Submitted</b>${q.submitted_at
                 ? " on " + esc(new Date(q.submitted_at).toLocaleString()) : ""}` +
               " &mdash; each student can attempt a quiz only once."
-            : open ? "Access code required &mdash; given by your Admin"
+            : open ? "Access code required &mdash; given by your Admin" +
+                (q.rescheduled_for_you
+                  ? "<br><b>Rescheduled for you by your Admin</b> - the schedule above is your personal window."
+                  : "")
                 : esc(q.schedule_status === "ended"
                     ? "This quiz has ended and can no longer be started."
                     : "This quiz is scheduled. You can start it at the start date/time above.")) +
@@ -1393,6 +1704,163 @@ function bindDeleteButtons() {
     };
   });
 }
+// ---- Admin: Edit Quiz + Reschedule for one student ------------------
+let editingQuizId = null;
+function showEditQuiz(quizId) {
+  const q = (window._adminQuizzesById || {})[quizId];
+  if (!q) return;
+  editingQuizId = quizId;
+  $("rescheduleQuizForm").classList.add("hidden");
+  $("editQuizTitle").value = q.title || "";
+  $("editQuizDifficulty").value = q.difficulty || "medium";
+  $("editQuizTimer").value = q.timer_per_question || 0;
+  $("editQuizPerQuestionTimer").value = q.per_question_timer ? "1" : "0";
+  $("editQuizProctored").value = q.proctored ? "1" : "0";
+  setChecklistProctorOptions("edit", q.proctor_options);
+  $("editQuizAllowPrevious").value = q.allow_previous ? "1" : "0";
+  setChecklist("editQuizBranch", "editQuizBranchSummary",
+    "All Branches", q.branches);
+  setChecklist("editQuizClass", "editQuizClassSummary",
+    "All Classes", q.classes);
+  $("editQuizStartAt").value = toLocalInputValue(q.starts_at);
+  $("editQuizEndAt").value = toLocalInputValue(q.ends_at);
+  $("editQuizAccessCode").value = q.access_code || "";
+  $("editQuizAccessCode").disabled = false;
+  $("editQuizRegenerateCode").checked = false;
+  $("editQuizError").classList.add("hidden");
+  $("editQuizForm").classList.remove("hidden");
+  $("editQuizForm").scrollIntoView({ behavior: "smooth" });
+}
+function bindEditQuizButtons() {
+  document.querySelectorAll("[data-edit-quiz]").forEach((btn) => {
+    btn.onclick = () => showEditQuiz(btn.dataset.editQuiz);
+  });
+}
+$("editQuizRegenerateCode").onchange = (e) => {
+  $("editQuizAccessCode").disabled = e.target.checked;
+};
+$("cancelEditQuizBtn").onclick = () => {
+  editingQuizId = null;
+  $("editQuizForm").classList.add("hidden");
+};
+$("editQuizForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!editingQuizId) return;
+  $("editQuizError").classList.add("hidden");
+  try {
+    const res = await api(`/api/quizzes/${encodeURIComponent(editingQuizId)}`, {
+      method: "PUT", body: JSON.stringify({
+        title: $("editQuizTitle").value.trim(),
+        difficulty: $("editQuizDifficulty").value,
+        timer_per_question: Number($("editQuizTimer").value || 0),
+        per_question_timer: $("editQuizPerQuestionTimer").value === "1",
+        proctored: $("editQuizProctored").value === "1",
+        proctor_options: getChecklistProctorOptions("edit"),
+        allow_previous: $("editQuizAllowPrevious").value === "1",
+        branches: selectedChecklist("editQuizBranch", "All Branches"),
+        classes: selectedChecklist("editQuizClass", "All Classes"),
+        starts_at: fromLocalInputValue($("editQuizStartAt").value),
+        ends_at: fromLocalInputValue($("editQuizEndAt").value),
+        access_code: $("editQuizAccessCode").value.trim(),
+        regenerate_access_code: $("editQuizRegenerateCode").checked,
+      })});
+    editingQuizId = null;
+    $("editQuizForm").classList.add("hidden");
+    $("adminQuizMsg").textContent = res.message;
+    $("adminQuizMsg").classList.remove("hidden");
+    loadQuizLists();
+  } catch (err) {
+    $("editQuizError").textContent = err.message;
+    $("editQuizError").classList.remove("hidden");
+  }
+};
+let reschedulingQuizId = null;
+async function loadRescheduleList() {
+  if (!reschedulingQuizId) return;
+  try {
+    const { reschedules } = await api(
+      `/api/admin/quizzes/${encodeURIComponent(reschedulingQuizId)}/reschedules`);
+    $("rescheduleList").innerHTML = reschedules.length
+      ? `<h4>Current reschedules for this quiz</h4>` + reschedules.map((r) =>
+        `<div class="quiz-item"><div><h3>${esc(r.student_name || r.student)}</h3>` +
+        `<div class="quiz-meta">${esc(r.student)}<br>${esc(scheduleText(r))} ` +
+        `&middot; <b>${esc(scheduleStatusLabel(r))}</b></div></div>` +
+        `<button class="btn danger" type="button" data-remove-reschedule="${esc(r.student)}">Remove</button></div>`).join("")
+      : `<p class="muted">No student reschedules for this quiz yet.</p>`;
+    document.querySelectorAll("[data-remove-reschedule]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm(`Remove reschedule for ${btn.dataset.removeReschedule}?\n\n` +
+            `The normal quiz schedule will apply to them again.`)) return;
+        try {
+          const res = await api(
+            `/api/admin/quizzes/${encodeURIComponent(reschedulingQuizId)}` +
+            `/reschedule/${encodeURIComponent(btn.dataset.removeReschedule)}`,
+            { method: "DELETE" });
+          $("adminQuizMsg").textContent = res.message;
+          $("adminQuizMsg").classList.remove("hidden");
+          loadRescheduleList();
+        } catch (err) { alert(err.message); }
+      };
+    });
+  } catch (err) {
+    $("rescheduleList").innerHTML = `<p class="error">${esc(err.message)}</p>`;
+  }
+}
+async function showRescheduleQuiz(quizId, title, student) {
+  reschedulingQuizId = quizId;
+  $("editQuizForm").classList.add("hidden");
+  showPanel("adminQuizzesSection");
+  $("rescheduleQuizTitle").textContent = title || "Quiz";
+  $("rescheduleStudent").value = student || "";
+  $("rescheduleStartAt").value = "";
+  $("rescheduleEndAt").value = "";
+  $("rescheduleAllowRetake").checked = true;
+  $("rescheduleError").classList.add("hidden");
+  $("rescheduleQuizForm").classList.remove("hidden");
+  $("rescheduleQuizForm").scrollIntoView({ behavior: "smooth" });
+  // Student suggestions for the username field (typing also works).
+  try {
+    const { students } = await api("/api/admin/students");
+    $("rescheduleStudentList").innerHTML = students
+      .filter((st) => (st.status || "approved") === "approved")
+      .map((st) => `<option value="${esc(st.username)}">${esc(st.display_name || "")}</option>`)
+      .join("");
+  } catch { /* datalist is only a convenience */ }
+  loadRescheduleList();
+}
+function bindRescheduleButtons(container) {
+  if (!container) return;
+  container.querySelectorAll("[data-reschedule-quiz]").forEach((btn) => {
+    btn.onclick = () => showRescheduleQuiz(
+      btn.dataset.rescheduleQuiz, btn.dataset.quizTitle,
+      btn.dataset.rescheduleStudent || "");
+  });
+}
+$("cancelRescheduleBtn").onclick = () => {
+  reschedulingQuizId = null;
+  $("rescheduleQuizForm").classList.add("hidden");
+};
+$("rescheduleQuizForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!reschedulingQuizId) return;
+  $("rescheduleError").classList.add("hidden");
+  try {
+    const res = await api(
+      `/api/admin/quizzes/${encodeURIComponent(reschedulingQuizId)}/reschedule`, {
+        method: "POST", body: JSON.stringify({
+          student: $("rescheduleStudent").value.trim(),
+          starts_at: fromLocalInputValue($("rescheduleStartAt").value),
+          ends_at: fromLocalInputValue($("rescheduleEndAt").value),
+          allow_retake: $("rescheduleAllowRetake").checked,
+        })});
+    $("adminQuizMsg").textContent = res.message;
+    $("adminQuizMsg").classList.remove("hidden");
+    loadRescheduleList(); loadQuizLists(); loadHistory();
+  } catch (err) {
+    $("rescheduleError").textContent = err.message;
+    $("rescheduleError").classList.remove("hidden");
+  }
+};
 // Student must enter the Admin's access code before the quiz can start.
 function showCodeEntry(quizId, title) {
   pendingQuiz = { quiz_id: quizId, title };
@@ -1416,12 +1884,42 @@ function showInstructions(meta, code) {
     `${meta.question_count} questions - One attempt only - ${timerText(meta)} - ` +
     `Previous question: ${meta.allow_previous ? "allowed" : "not allowed"} - ` +
     `${scheduleText(meta)} - ` +
-    `Proctored Mode: ${meta.proctored ? "On (camera + microphone)" : "Off"}`;
+    `Proctored Mode: ${proctorOptionsText(meta)}`;
+  const options = meta.proctored
+    ? normalizeProctorOptions(meta.proctor_options) : [];
+  const has = (o) => options.includes(o);
+  const items = [];
+  if (!meta.proctored) items.push("Proctored Mode is <b>Off</b> for this quiz.");
+  if (has("camera")) items.push("Your <b>camera will stay ON</b> during the quiz.");
+  if (has("microphone")) items.push("Your <b>microphone will stay ON</b> during the quiz.");
+  const detection = ["phone_detection", "second_person", "no_face",
+    "look_away", "low_light"].filter(has)
+    .map((o) => PROCTOR_OPTION_LABELS[o].toLowerCase());
+  if (detection.length)
+    items.push(`AI detection will watch for: <b>${detection.join(", ")}</b>.`);
+  if (has("loud_audio")) items.push("<b>Loud audio</b> gives a warning - stay silent.");
+  if (has("tab_switch")) items.push("<b>Tab switching / losing window focus</b> gives a warning.");
+  if (has("multiple_tabs")) items.push("Opening this quiz in <b>multiple tabs</b> gives a warning.");
+  if (has("fullscreen")) items.push("The quiz runs in <b>fullscreen</b>; leaving fullscreen gives a warning.");
+  if (has("copy_paste")) items.push("<b>Copy, paste and right-click are disabled.</b>");
+  if (has("screenshot")) items.push("<b>Screenshot shortcuts</b> are detected (best effort) and give a warning.");
+  if (has("headphones")) items.push("<b>Headphone/headset devices</b> are checked (best effort).");
+  if (meta.proctored) {
+    items.push("<b>3 warnings will auto-submit your quiz.</b>");
+    if (has("camera"))
+      items.push("<b>Photo proof:</b> one camera snapshot is sent to the Admin only when a warning occurs. There is no continuous recording.");
+  }
+  items.push("<b>One attempt only:</b> once you submit, this quiz shows <b>Quiz Submitted</b> and cannot be started again.");
+  $("instructionsList").innerHTML =
+    items.map((i) => `<li>${i}</li>`).join("");
   $("agreeCheckbox").checked = false;
   $("startQuizBtn").disabled = true;
   $("instructionsError").classList.add("hidden");
   showPanel("instructionsSection");
-  if (meta.proctored) loadDetectionModels().catch(() => {});
+  if (meta.proctored && normalizeProctorOptions(meta.proctor_options)
+      .some((o) => ["phone_detection", "second_person", "no_face",
+                    "look_away"].includes(o)))
+    loadDetectionModels().catch(() => {});
   setStep(1);
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -1436,7 +1934,8 @@ $("startQuizBtn").onclick = async () => {
     });
     pendingQuiz = null;
     quizSettings = { timer_per_question: quiz.timer_per_question,
-      proctored: quiz.proctored, allow_previous: !!quiz.allow_previous };
+      proctored: quiz.proctored, proctor_options: quiz.proctor_options,
+      allow_previous: !!quiz.allow_previous };
     expiredQuestions = new Set();
     answers = Array(quiz.questions.length).fill(null);
     questionSecondsLeft = Array(quiz.questions.length)
@@ -1609,6 +2108,8 @@ $("totalTime").addEventListener("change", () => {
   .forEach((id) => $(id).addEventListener("change", updateQuizSummary));
 document.querySelectorAll("#quizBranch input, #quizClass input")
   .forEach((b) => b.addEventListener("change", updateQuizSummary));
+document.querySelectorAll(".create-proctor-option, #createProctorSelectAll")
+  .forEach((b) => b.addEventListener("change", updateQuizSummary));
 
 // One-line plain summary so the Admin can publish without opening
 // Advanced Options: shows every default that will be used.
@@ -1630,7 +2131,10 @@ function updateQuizSummary() {
     : "opens immediately";
   el.innerHTML = `<b>Ready to publish:</b> ${count} questions &middot; ` +
     `${difficulty[0].toUpperCase() + difficulty.slice(1)} &middot; ${time} ` +
-    `&middot; Proctored ${$("proctored").value === "1" ? "On" : "Off"} ` +
+    `&middot; Proctored ${$("proctored").value === "1"
+      ? proctorOptionsText({ proctored: true,
+          proctor_options: getChecklistProctorOptions("create") })
+      : "Off"} ` +
     `&middot; ${esc(branches)} / ${esc(classes)} &middot; ${esc(when)}. ` +
     `Change anything in Advanced Options below if needed.`;
 }
@@ -1657,6 +2161,7 @@ function resetCreateQuizForm() {
   $("totalTime").disabled = false;
   $("perQuestionTimer").value = "1";
   $("proctored").value = "1";
+  setChecklistProctorOptions("create", null);
   $("allowPrevious").value = "0";
   $("shuffle").value = "1";
   [["quizBranch", "quizBranchSummary", "All Branches", "quizBranchDropdown"],
@@ -1703,6 +2208,7 @@ $("generateBtn").onclick = async () => {
       total_time_seconds: $("perQuestionTimer").value === "1"
         ? Math.round((Number($("totalTime").value) || 0) * 60) : 0,
       proctored: $("proctored").value === "1",
+      proctor_options: getChecklistProctorOptions("create"),
       branches: selectedChecklist("quizBranch", "All Branches"),
       classes: selectedChecklist("quizClass", "All Classes"),
       starts_at: startsAt ? startsAt.toISOString() : null,
@@ -1941,19 +2447,24 @@ $("downloadBtn").onclick = () => {
   a.download = "quiz-result.txt"; a.click();
 };
 
-function attemptsTable(attempts, isAdmin) {
+function attemptsTable(attempts, isAdmin, showReschedule = isAdmin) {
   if (!attempts.length) return `<p class="muted">No quiz attempts yet.</p>`;
   return `<div class="table-wrap"><table><tr>${isAdmin ? "<th>Student</th>" : ""}<th>Quiz</th>` +
-    `<th>Date Submitted</th><th>Marks</th><th>Score</th><th>Warnings</th><th>Time Taken</th></tr>` +
+    `<th>Date Submitted</th><th>Marks</th><th>Score</th><th>Warnings</th><th>Time Taken</th>` +
+    `${showReschedule ? "<th>Action</th>" : ""}</tr>` +
     attempts.map((a) =>
       `<tr>${isAdmin ? `<td>${esc(a.student_name || a.student || "-")}` +
         `${a.student_name && a.student ? `<br><small class="muted">${esc(a.student)}</small>` : ""}</td>` : ""}` +
-      `<td>${esc(a.quiz_title || "Quiz")}</td>` +
+      `<td>${esc(a.quiz_title || "Quiz")}` +
+      `${a.reset_at ? "<br><small>Reset by Admin (retake allowed)</small>" : ""}</td>` +
       `<td>${new Date(a.submitted_at || a.created_at).toLocaleString()}</td>` +
       `<td><b>${a.marks ?? a.correct} / ${a.max_marks ?? a.total}</b></td>` +
       `<td>${a.score}%</td>` +
       `<td>${a.warnings || 0} / ${MAX_WARNINGS}${a.auto_submitted ? "<br><small>Auto-submitted</small>" : ""}</td>` +
-      `<td>${a.time_taken_seconds}s</td></tr>`).join("") + "</table></div>";
+      `<td>${a.time_taken_seconds}s</td>` +
+      `${showReschedule && a.quiz_id && a.student && !a.reset_at
+        ? `<td><button class="btn secondary" type="button" data-reschedule-quiz="${esc(a.quiz_id)}" data-quiz-title="${esc(a.quiz_title || "Quiz")}" data-reschedule-student="${esc(a.student)}">Reschedule</button></td>`
+        : showReschedule ? "<td>-</td>" : ""}</tr>`).join("") + "</table></div>";
 }
 async function loadHistory() {
   if (!currentUser) return;
@@ -1966,6 +2477,7 @@ async function loadHistory() {
       ? attemptsTable(attempts, isAdmin)
       : `<p class="muted">${isAdmin ? "No quiz attempts yet."
           : "You have not attempted any quiz yet. Your previous quizzes and marks will appear here."}</p>`;
+    bindRescheduleButtons($("history"));
   } catch (e) {
     $("history").innerHTML =
       `<p class="error">Could not load previous quizzes: ${esc(e.message)} ` +
@@ -2083,7 +2595,8 @@ async function showStudentDetail(username, scroll = true) {
       showAdminStudentsMsg(res.message);
       loadAdminStudents(); loadHistory(); loadWarningProof();
     };
-    $("studentDetailAttempts").innerHTML = attemptsTable(data.attempts, false);
+    $("studentDetailAttempts").innerHTML = attemptsTable(data.attempts, false, true);
+    bindRescheduleButtons($("studentDetailAttempts"));
     $("studentDetailWarnings").innerHTML = proofGrid(data.warnings, false);
     bindProofDeleteButtons($("studentDetailWarnings"),
       () => showStudentDetail(username, false));
