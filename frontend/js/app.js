@@ -8,6 +8,7 @@ const API = location.protocol.startsWith("http")
 const $ = (id) => document.getElementById(id);
 let difficulty = "medium", quiz = null, current = 0, answers = [];
 let timerId = null, secondsLeft = 0, startedAt = 0, lastResult = null;
+let quizSubmitted = false, autoSubmitRetryTimer = null;
 let questionSecondsLeft = [], lastTickAt = 0;
 let currentUser = null, loginRole = "admin", pendingQuiz = null;
 let quizSettings = { timer_per_question: 0, proctored: true, allow_previous: false };
@@ -89,6 +90,7 @@ const MAX_WARNINGS = 3;
 const proctor = {
   enabled: false, active: false, warnings: 0, away: false,
   stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
+  watchdogTimer: null,
   detectTimer: null, detecting: false, faceDetector: null, cocoModel: null,
   blazeModel: null,
   // A clearly detected mobile phone warns on the first check; a second
@@ -108,7 +110,29 @@ const proctor = {
 };
 
 function updateProctorUI() {
-  $("warningCount").textContent = `Warnings: ${proctor.warnings} / ${MAX_WARNINGS}`;
+  $("warningCount").textContent =
+    `Warnings: ${Math.min(proctor.warnings, MAX_WARNINGS)} / ${MAX_WARNINGS}`;
+}
+// Once maximum warnings are reached the quiz is locked: no answering,
+// no navigating, until the auto-submit lands on the server.
+function lockQuizUI() {
+  document.querySelectorAll("#options .option")
+    .forEach((b) => { b.disabled = true; });
+  $("nextBtn").disabled = true;
+  $("prevBtn").disabled = true;
+}
+function clearAutoSubmitTimers() {
+  clearInterval(proctor.watchdogTimer); proctor.watchdogTimer = null;
+  clearTimeout(autoSubmitRetryTimer); autoSubmitRetryTimer = null;
+}
+// Auto-submit must never be one-shot: if the submit request fails
+// (network drop, server waking up), keep retrying with the quiz locked
+// instead of leaving it open at 3/3 warnings.
+function scheduleAutoSubmitRetry() {
+  clearTimeout(autoSubmitRetryTimer);
+  autoSubmitRetryTimer = setTimeout(() => {
+    if (quiz && !quizSubmitted && !submitting) submitQuiz();
+  }, 2500);
 }
 function showProctorNotice(msg) {
   $("proctorWarning").textContent = msg;
@@ -141,18 +165,24 @@ function reportWarningProof(reason, type) {
   pendingWarningUploads.push(upload);
 }
 function addWarning(reason, type) {
-  if (!proctor.active) return;
+  if (!proctor.active || proctor.autoSubmitted) return;
   proctor.warnings++;
-  reportWarningProof(reason, type);
-  updateProctorUI();
+  // Proof upload / UI updates must never block the auto-submit below.
+  try { reportWarningProof(reason, type); } catch { /* proof is best-effort */ }
+  try { updateProctorUI(); } catch { /* ignore */ }
   if (proctor.warnings >= MAX_WARNINGS) {
     proctor.autoSubmitted = true;
-    showProctorNotice(`Warning ${proctor.warnings}/${MAX_WARNINGS}: ${reason}. ` +
-      "Maximum warnings reached. Your quiz is being auto-submitted.");
+    try {
+      showProctorNotice(`Warning ${MAX_WARNINGS}/${MAX_WARNINGS}: ${reason}. ` +
+        "Maximum warnings reached. Your quiz is being auto-submitted.");
+      lockQuizUI();
+    } catch { /* ignore */ }
     submitQuiz();
   } else {
-    showProctorNotice(`Warning ${proctor.warnings}/${MAX_WARNINGS}: ${reason}. ` +
-      `The quiz will auto-submit at ${MAX_WARNINGS} warnings.`);
+    try {
+      showProctorNotice(`Warning ${proctor.warnings}/${MAX_WARNINGS}: ${reason}. ` +
+        `The quiz will auto-submit at ${MAX_WARNINGS} warnings.`);
+    } catch { /* ignore */ }
   }
 }
 function blockAction(e) {
@@ -171,12 +201,17 @@ document.addEventListener("keydown", (e) => {
   }
 });
 document.addEventListener("visibilitychange", () => {
-  if (!proctor.active) return;
-  if (document.hidden) {
-    if (!proctor.away) { proctor.away = true; addWarning("Tab switch detected", "tab-switch"); }
-  } else {
+  if (!document.hidden) {
     proctor.away = false;
+    // Back on the quiz tab with maximum warnings: make sure the
+    // auto-submit actually goes through (timers are throttled while
+    // the tab is hidden, so a retry may not have fired yet).
+    if (quiz && !quizSubmitted && !submitting &&
+        proctor.warnings >= MAX_WARNINGS) submitQuiz();
+    return;
   }
+  if (!proctor.active) return;
+  if (!proctor.away) { proctor.away = true; addWarning("Tab switch detected", "tab-switch"); }
 });
 window.addEventListener("blur", () => {
   if (!proctor.active || proctor.away) return;
@@ -430,8 +465,16 @@ async function startProctor() {
   $("proctorWarning").classList.add("hidden");
   $("proctorBar").classList.toggle("hidden", !proctor.enabled);
   $("quizSection").classList.toggle("proctored", proctor.enabled);
+  clearInterval(proctor.watchdogTimer); proctor.watchdogTimer = null;
   if (!proctor.enabled) return;
   proctor.active = true;
+  // Watchdog: whatever path gave the warnings, once the count reaches
+  // the maximum the quiz auto-submits. This also covers a submit call
+  // swallowed because another submit was already in flight and failed.
+  proctor.watchdogTimer = setInterval(() => {
+    if (quiz && !quizSubmitted && !submitting &&
+        proctor.warnings >= MAX_WARNINGS) submitQuiz();
+  }, 1000);
   updateProctorUI();
   $("cameraStatus").textContent = "Camera: starting...";
   $("micStatus").textContent = "Microphone: starting...";
@@ -544,7 +587,7 @@ $("signupForm").onsubmit = async (e) => {
   }
 };
 $("logoutBtn").onclick = async () => {
-  clearInterval(timerId); stopProctor();
+  clearInterval(timerId); clearAutoSubmitTimers(); stopProctor();
   try { await api("/api/logout", { method: "POST", body: "{}" }); } catch { /* still log out locally */ }
   currentUser = null; quiz = null; lastResult = null;
   showLogin();
@@ -1091,6 +1134,7 @@ $("startQuizBtn").onclick = async () => {
     questionSecondsLeft = Array(quiz.questions.length)
       .fill(Number(quiz.timer_per_question || 0));
     current = 0; startedAt = Date.now(); submitting = false;
+    quizSubmitted = false; clearTimeout(autoSubmitRetryTimer);
     showPanel("quizSection");
     $("quizTitle").textContent = quiz.title || `Quiz (${quiz.difficulty})`;
     setStep(2); startTimer(); renderQuestion(); startProctor();
@@ -1322,7 +1366,10 @@ function renderQuestion() {
     const btn = document.createElement("button");
     btn.className = "option" + (answers[current] === opt ? " selected" : "");
     btn.textContent = `${"ABCD"[i]}. ${opt}`;
-    btn.onclick = () => { answers[current] = opt; renderQuestion(); };
+    btn.onclick = () => {
+      if (proctor.autoSubmitted) return;  // locked: auto-submitting
+      answers[current] = opt; renderQuestion();
+    };
     $("options").appendChild(btn);
   });
   // Palette: clickable only if Admin allowed going back.
@@ -1339,19 +1386,23 @@ function renderQuestion() {
     $("palette").appendChild(b);
   });
   // Expired (timed-out) questions can be viewed but not changed.
-  if (expiredQuestions.has(current))
+  // After maximum warnings the whole quiz is locked for auto-submit.
+  if (expiredQuestions.has(current) || proctor.autoSubmitted)
     document.querySelectorAll("#options .option")
       .forEach((b) => { b.disabled = true; });
   const isLast = current === quiz.questions.length - 1;
   $("nextBtn").classList.toggle("hidden", isLast);
+  $("nextBtn").disabled = proctor.autoSubmitted;
   // Submit is visible during the whole quiz, on every question.
   $("submitBtn").classList.remove("hidden");
   $("prevBtn").classList.toggle("hidden",
     !(quizSettings.allow_previous && current > 0));
+  $("prevBtn").disabled = proctor.autoSubmitted;
   updateTimerDisplay();
 }
 $("nextBtn").onclick = () => {
-  if (!quiz || current >= quiz.questions.length - 1) return;
+  if (!quiz || proctor.autoSubmitted ||
+      current >= quiz.questions.length - 1) return;
   if (!answers[current] && !quizSettings.allow_previous &&
       !confirm("You have not answered this question. You cannot come back " +
                "to it. Move to the next question?")) return;
@@ -1359,10 +1410,14 @@ $("nextBtn").onclick = () => {
   renderQuestion();
 };
 $("prevBtn").onclick = () => {
-  if (!quiz || !quizSettings.allow_previous || current <= 0) return;
+  if (!quiz || proctor.autoSubmitted ||
+      !quizSettings.allow_previous || current <= 0) return;
   current--; renderQuestion();
 };
 $("submitBtn").onclick = () => {
+  // Already auto-submitting (maximum warnings): just make sure the
+  // submit goes through, no confirmation needed.
+  if (proctor.autoSubmitted) { submitQuiz(); return; }
   const left = answers.filter((a) => !a).length;
   if (left && !confirm(`${left} question(s) are unanswered. Submit anyway?`)) return;
   submitQuiz();
@@ -1370,25 +1425,37 @@ $("submitBtn").onclick = () => {
 
 let submitting = false;
 async function submitQuiz() {
-  if (submitting || !quiz) return;
+  if (submitting || !quiz || quizSubmitted) return;
   submitting = true;
   clearInterval(timerId);
-  const warnings = proctor.warnings, autoSubmitted = proctor.autoSubmitted, wasProctored = proctor.enabled;
+  const warnings = proctor.warnings, wasProctored = proctor.enabled;
+  const autoSubmitted = proctor.autoSubmitted || warnings >= MAX_WARNINGS;
+  if (autoSubmitted) {
+    proctor.autoSubmitted = true;
+    try { lockQuizUI(); } catch { /* ignore */ }
+  }
   // Let warning photo-proof uploads finish (briefly) before submitting,
-  // so the Admin sees the proof linked to this attempt.
+  // so the Admin sees the proof linked to this attempt. Shorter wait
+  // when auto-submitting: the submit itself must not be delayed.
   if (pendingWarningUploads.length) {
     await Promise.race([
       Promise.allSettled(pendingWarningUploads.splice(0)),
-      new Promise((r) => setTimeout(r, 3000)),
+      new Promise((r) => setTimeout(r, autoSubmitted ? 1500 : 3000)),
     ]);
   }
   stopProctor();
   try {
-    lastResult = await api("/api/submit", { method: "POST", body: JSON.stringify({
-      quiz_id: quiz.quiz_id, answers,
-      time_taken_seconds: Math.round((Date.now() - startedAt) / 1000),
-      warnings, auto_submitted: autoSubmitted,
-    })});
+    // keepalive: the submit still completes if the student switches
+    // tab/app right at the moment of auto-submit.
+    lastResult = await api("/api/submit", { method: "POST", keepalive: true,
+      body: JSON.stringify({
+        quiz_id: quiz.quiz_id, answers,
+        time_taken_seconds: Math.round((Date.now() - startedAt) / 1000),
+        warnings: Math.min(warnings, MAX_WARNINGS),
+        auto_submitted: autoSubmitted,
+      })});
+    quizSubmitted = true;
+    clearAutoSubmitTimers();
     showPanel("resultSection");
     setStep(3);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1406,16 +1473,38 @@ async function submitQuiz() {
     await loadHistory();
     await loadQuizLists();
   } catch (e) {
-    submitting = false; alert(e.message);
-    // Already submitted (e.g. in another tab): back to the list,
+    submitting = false;
+    // Already submitted (e.g. in another tab, or an earlier attempt
+    // actually saved but its response was lost): back to the list,
     // which now shows "Quiz Submitted" for this quiz.
-    if (/quiz submitted|only once/i.test(e.message)) goHome();
+    if (/quiz submitted|only once/i.test(e.message)) {
+      quizSubmitted = true;
+      clearAutoSubmitTimers();
+      alert(e.message);
+      goHome();
+      return;
+    }
+    if (autoSubmitted) {
+      // Maximum warnings reached: the quiz stays locked and the
+      // auto-submit retries automatically until it lands. Never
+      // leave the student answering at 3/3 warnings.
+      try {
+        showProctorNotice("Maximum warnings reached. Auto-submitting " +
+          "your quiz... please wait, do not close this tab.");
+        lockQuizUI();
+      } catch { /* ignore */ }
+      scheduleAutoSubmitRetry();
+      return;
+    }
+    alert(e.message);
   }
 }
 
 function goHome() {
   clearInterval(timerId);
+  clearAutoSubmitTimers();
   stopProctor();
+  quizSubmitted = false;
   quiz = null; answers = []; current = 0; lastResult = null;
   if (currentUser) showDashboard(); else showLogin();
 }
