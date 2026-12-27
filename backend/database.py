@@ -16,8 +16,9 @@ DB_PATH = os.environ.get(
 # stored as salted hashes in the database.
 DEMO_USERS = (
     ("admin", "admin123", "admin", "Administrator"),
-    ("student", "student123", "student", "Demo Student"),
 )
+# Old seeded demo student removed: real students are the group members
+# below plus Admin-approved signups. init_db deletes the legacy row.
 
 # Primary Admin account (the demo admin above is kept as a fallback).
 PRIMARY_ADMIN_USERS = (
@@ -26,7 +27,10 @@ PRIMARY_ADMIN_USERS = (
 )
 
 # Group member student accounts: PRN is the user ID, password is the
-# member's first name followed by @123 (e.g. Akash@123).
+# member's first name followed by @123 (e.g. Akash@123). All four are
+# CSE branch, TE class, so quizzes scheduled for CSE/TE reach them.
+GROUP_MEMBER_BRANCH = "CSE"
+GROUP_MEMBER_CLASS = "TE"
 GROUP_MEMBER_USERS = (
     ("2125UCEM2048", "Akash@123", "student", "Akash Rajendra Pandhare"),
     ("2125UCEM2049", "Tanmay@123", "student", "Tanmay Manik Masal"),
@@ -97,6 +101,32 @@ def init_db():
         _add_column_if_missing(conn, "users", "created_at", "TEXT")
         _add_column_if_missing(conn, "users", "notification_status", "TEXT")
         _add_column_if_missing(conn, "users", "notification_message", "TEXT")
+        # Branch + Class cohort for quiz scheduling.
+        _add_column_if_missing(conn, "users", "branch", "TEXT")
+        _add_column_if_missing(conn, "users", "class_name", "TEXT")
+        _add_column_if_missing(conn, "quizzes", "branch", "TEXT")
+        _add_column_if_missing(conn, "quizzes", "class_name", "TEXT")
+        # Remove the old seeded demo student (group members are kept).
+        conn.execute("DELETE FROM users WHERE username = 'student'"
+                     " AND role = 'student'")
+        # Invalid-activity photo proof: one row per proctoring warning.
+        # A snapshot is captured in the student's browser ONLY when a
+        # warning is detected (never continuously) and stored here so
+        # the Admin can review it. photo is a small JPEG data URL, or
+        # NULL when no camera frame was available (e.g. tab switch with
+        # the camera off).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS warning_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quiz_id TEXT,
+                student TEXT,
+                warning_type TEXT,
+                reason TEXT,
+                photo TEXT,
+                attempt_id INTEGER,
+                created_at TEXT
+            )"""
+        )
         conn.execute("UPDATE users SET status = 'approved'"
                      " WHERE status IS NULL OR status = ''")
         # Backfill an access code for quizzes published before this feature.
@@ -115,8 +145,7 @@ def init_db():
         # The primary Admin and group members are upserted so their
         # user IDs and passwords are always in place, even on a
         # database seeded by an earlier version.
-        for username, password, role, display_name in (
-                PRIMARY_ADMIN_USERS + GROUP_MEMBER_USERS):
+        for username, password, role, display_name in PRIMARY_ADMIN_USERS:
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, display_name, status)"
                 " VALUES (?, ?, ?, ?, 'approved')"
@@ -127,12 +156,28 @@ def init_db():
                 " status = 'approved'",
                 (username, generate_password_hash(password), role, display_name),
             )
+        for username, password, role, display_name in GROUP_MEMBER_USERS:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, display_name,"
+                " status, branch, class_name)"
+                " VALUES (?, ?, ?, ?, 'approved', ?, ?)"
+                " ON CONFLICT(username) DO UPDATE SET"
+                " password_hash = excluded.password_hash,"
+                " role = excluded.role,"
+                " display_name = excluded.display_name,"
+                " status = 'approved',"
+                " branch = excluded.branch,"
+                " class_name = excluded.class_name",
+                (username, generate_password_hash(password), role, display_name,
+                 GROUP_MEMBER_BRANCH, GROUP_MEMBER_CLASS),
+            )
 
 
 def _public_user(row):
     return {"username": row["username"], "role": row["role"],
             "display_name": row["display_name"],
             "email": row["email"], "status": row["status"] or "approved",
+            "branch": row["branch"], "class_name": row["class_name"],
             "created_at": row["created_at"],
             "notification_status": row["notification_status"],
             "notification_message": row["notification_message"]}
@@ -145,12 +190,18 @@ def authenticate(username, password):
     """
     with _connect() as conn:
         row = conn.execute(
-            # COLLATE NOCASE so a PRN typed in any case (2125UCEM2048
-            # or 2125ucem2048) matches the stored user ID.
+            # Login ID may be the PRN/user ID OR the email address; the
+            # password is the same either way. COLLATE NOCASE so a PRN
+            # or email typed in any case matches. An exact user-ID match
+            # wins over an email match if both somehow exist.
             "SELECT username, password_hash, role, display_name, email,"
-            " status, created_at, notification_status, notification_message"
-            " FROM users WHERE username = ? COLLATE NOCASE",
-            (username,),
+            " status, created_at, notification_status, notification_message,"
+            " branch, class_name"
+            " FROM users WHERE username = ? COLLATE NOCASE"
+            " OR email = ? COLLATE NOCASE"
+            " ORDER BY CASE WHEN username = ? COLLATE NOCASE THEN 0 ELSE 1 END"
+            " LIMIT 1",
+            (username, username, username),
         ).fetchone()
     if not row or not check_password_hash(row["password_hash"], password):
         return None
@@ -169,7 +220,8 @@ def get_user(username):
     with _connect() as conn:
         row = conn.execute(
             "SELECT username, password_hash, role, display_name, email,"
-            " status, created_at, notification_status, notification_message"
+            " status, created_at, notification_status, notification_message,"
+            " branch, class_name"
             " FROM users WHERE username = ? COLLATE NOCASE",
             (username,),
         ).fetchone()
@@ -177,7 +229,7 @@ def get_user(username):
 
 
 def create_student(username, password, display_name, email=None,
-                   status="approved"):
+                   status="approved", branch=None, class_name=None):
     """Create a student account. Raises ValueError on duplicates."""
     username = (username or "").strip()
     email = (email or "").strip().lower() or None
@@ -191,18 +243,33 @@ def create_student(username, password, display_name, email=None,
                 "SELECT 1 FROM users WHERE email = ? COLLATE NOCASE",
                 (email,)).fetchone():
             raise ValueError("This email is already registered with another account.")
+        # Login accepts user ID or email, so neither may collide with
+        # another account's other identifier.
+        if conn.execute("SELECT 1 FROM users WHERE email = ? COLLATE NOCASE",
+                        (username,)).fetchone():
+            raise ValueError(
+                "This user ID is already registered. Please log in, or "
+                "contact the Admin if you forgot your password.")
+        if email and conn.execute(
+                "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE",
+                (email,)).fetchone():
+            raise ValueError("This email is already registered with another account.")
         conn.execute(
             "INSERT INTO users (username, password_hash, role, display_name,"
-            " email, status, created_at) VALUES (?, ?, 'student', ?, ?, ?, ?)",
+            " email, status, created_at, branch, class_name)"
+            " VALUES (?, ?, 'student', ?, ?, ?, ?, ?, ?)",
             (username, generate_password_hash(password), display_name, email,
-             status, datetime.now(timezone.utc).isoformat()),
+             status, datetime.now(timezone.utc).isoformat(),
+             (branch or "").strip() or None,
+             (class_name or "").strip() or None),
         )
     return get_user(username)
 
 
 def list_students(status=None):
     query = ("SELECT username, password_hash, role, display_name, email,"
-             " status, created_at, notification_status, notification_message"
+             " status, created_at, notification_status, notification_message,"
+            " branch, class_name"
              " FROM users WHERE role = 'student'")
     params = []
     if status:
@@ -257,18 +324,22 @@ def normalize_access_code(code):
 
 
 def save_quiz(difficulty, questions, title=None, created_by=None,
-              timer_per_question=0, proctored=True):
+              timer_per_question=0, proctored=True, branch=None,
+              class_name=None):
     quiz_id = uuid.uuid4().hex[:12]
     with _connect() as conn:
         access_code = _new_access_code(conn)
         conn.execute(
             "INSERT INTO quizzes (id, difficulty, questions, created_at, title,"
-            " created_by, timer_per_question, proctored, access_code)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " created_by, timer_per_question, proctored, access_code,"
+            " branch, class_name)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (quiz_id, difficulty, json.dumps(questions),
              datetime.now(timezone.utc).isoformat(),
              title or f"Quiz ({difficulty.title()})", created_by,
-             int(timer_per_question or 0), 1 if proctored else 0, access_code),
+             int(timer_per_question or 0), 1 if proctored else 0, access_code,
+             (branch or "").strip() or None,
+             (class_name or "").strip() or None),
         )
     return quiz_id
 
@@ -283,6 +354,7 @@ def _quiz_summary(row, include_access_code=False):
         "total_time_seconds": (row["timer_per_question"] or 0)
         * len(json.loads(row["questions"])),
         "proctored": bool(row["proctored"]),
+        "branch": row["branch"], "class_name": row["class_name"],
         "created_by": row["created_by"],
         "created_at": row["created_at"],
     }
@@ -293,13 +365,29 @@ def _quiz_summary(row, include_access_code=False):
     return summary
 
 
-def list_quizzes(limit=50, include_access_code=False):
+def quiz_visible_to(quiz, branch, class_name):
+    """A quiz scheduled for a Branch/Class is visible only to students
+    of that cohort. Empty branch/class on the quiz means all students."""
+    def _match(scheduled, student_value):
+        return (not scheduled or not str(scheduled).strip()
+                or str(scheduled).strip().lower()
+                == str(student_value or "").strip().lower())
+    return (_match(quiz.get("branch"), branch)
+            and _match(quiz.get("class_name"), class_name))
+
+
+def list_quizzes(limit=50, include_access_code=False, branch=None,
+                 class_name=None, filter_for_student=False):
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM quizzes WHERE deleted_at IS NULL"
             " ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
-    return [_quiz_summary(r, include_access_code) for r in rows]
+    quizzes = [_quiz_summary(r, include_access_code) for r in rows]
+    if filter_for_student:
+        quizzes = [q for q in quizzes
+                   if quiz_visible_to(q, branch, class_name)]
+    return quizzes
 
 
 def get_quiz(quiz_id):
@@ -343,7 +431,7 @@ def delete_quiz(quiz_id):
 def save_attempt(quiz_id, result, time_taken_seconds, student=None,
                  warnings=0, auto_submitted=False):
     with _connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO attempts (quiz_id, score, correct, total,"
             " time_taken_seconds, created_at, student, warnings, auto_submitted)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -352,12 +440,70 @@ def save_attempt(quiz_id, result, time_taken_seconds, student=None,
              student, max(0, min(3, int(warnings or 0))),
              1 if auto_submitted else 0),
         )
+        attempt_id = cur.lastrowid
+        # Link this attempt's warning photo-proof events to it.
+        conn.execute(
+            "UPDATE warning_events SET attempt_id = ?"
+            " WHERE quiz_id = ? AND student = ? AND attempt_id IS NULL",
+            (attempt_id, quiz_id, student))
+    return attempt_id
+
+
+def save_warning_event(quiz_id, student, warning_type, reason, photo=None):
+    """Store one invalid-activity warning with its photo proof.
+
+    Returns the event id, or None if this student already has very many
+    events for the quiz (abuse guard; a real attempt auto-submits at 3).
+    """
+    with _connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM warning_events"
+            " WHERE quiz_id = ? AND student = ? AND attempt_id IS NULL",
+            (quiz_id, student)).fetchone()["n"]
+        if count >= 30:
+            return None
+        cur = conn.execute(
+            "INSERT INTO warning_events (quiz_id, student, warning_type,"
+            " reason, photo, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (quiz_id, student, warning_type, reason, photo,
+             datetime.now(timezone.utc).isoformat()))
+    return cur.lastrowid
+
+
+def list_warning_events(limit=100, student=None):
+    """Warning events with photo proof (Admin review)."""
+    query = ("SELECT warning_events.id, warning_events.quiz_id,"
+             " warning_events.student, warning_events.warning_type,"
+             " warning_events.reason, warning_events.photo,"
+             " warning_events.attempt_id, warning_events.created_at,"
+             " quizzes.title AS quiz_title,"
+             " users.display_name AS student_name"
+             " FROM warning_events"
+             " LEFT JOIN quizzes ON quizzes.id = warning_events.quiz_id"
+             " LEFT JOIN users ON users.username = warning_events.student"
+             " COLLATE NOCASE")
+    params = []
+    if student:
+        query += " WHERE warning_events.student = ? COLLATE NOCASE"
+        params.append(student)
+    query += " ORDER BY warning_events.id DESC LIMIT ?"
+    params.append(limit)
+    with _connect() as conn:
+        rows = conn.execute(query, params).fetchall()
+    events = []
+    for r in rows:
+        e = dict(r)
+        e["quiz_title"] = e["quiz_title"] or "Quiz"
+        e["has_photo"] = bool(e["photo"])
+        events.append(e)
+    return events
 
 
 def recent_attempts(limit=10, student=None):
     # Join quiz + user so the Admin sees who attempted which quiz, when
     # it was submitted, the score and the proctoring warnings.
-    query = ("SELECT attempts.quiz_id, attempts.score, attempts.correct,"
+    query = ("SELECT attempts.id, attempts.quiz_id, attempts.score,"
+             " attempts.correct,"
              " attempts.total, attempts.time_taken_seconds,"
              " attempts.created_at, attempts.student, attempts.warnings,"
              " attempts.auto_submitted, quizzes.title AS quiz_title,"
@@ -380,5 +526,8 @@ def recent_attempts(limit=10, student=None):
         a["auto_submitted"] = bool(a["auto_submitted"])
         a["quiz_title"] = a["quiz_title"] or "Quiz"
         a["submitted_at"] = a["created_at"]
+        # Marks obtained out of maximum marks, for history/detail views.
+        a["marks"] = a["correct"]
+        a["max_marks"] = a["total"]
         attempts.append(a)
     return attempts

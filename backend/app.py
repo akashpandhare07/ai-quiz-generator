@@ -3,9 +3,10 @@
 Run:  python app.py
 Then open http://127.0.0.1:5000  (the backend also serves the frontend)
 
-Login panels (demo accounts, passwords stored hashed in SQLite):
-  Admin    username: admin    password: admin123
-  Student  username: student  password: student123
+Login panels (passwords stored hashed in SQLite):
+  Admin    username: admin    password: admin123 (fallback)
+  Students group members by PRN (CSE branch, TE class) and
+           Admin-approved signups; no seeded demo student.
 
 Roles:
   Admin    adds notes, analyzes them and generates/publishes quizzes.
@@ -34,13 +35,24 @@ API:
   POST /api/submit          {quiz_id, answers, time_taken_seconds}
                             -> result + review (student)
   GET  /api/history         attempts (admin: all, student: own only)
-  POST /api/signup          {name, username, email, password} -> pending
+  POST /api/signup          {name, username, email, password, branch,
+                             class_name} -> pending
                             student account request for Admin approval
   POST /api/admin/students  create an approved student (admin)
   GET  /api/admin/students  all students + signup requests (admin)
   POST /api/admin/signup-requests/<username>/approve|reject (admin)
   POST /api/quizzes/<id>/verify-code  check access code, quiz meta only
                             (student; questions need agree + start)
+  POST /api/warnings        {quiz_id, warning_type, reason, photo}
+                            invalid-activity warning + camera snapshot
+                            proof, captured only when a warning occurs
+                            (student, quiz must be unlocked)
+  GET  /api/admin/warnings  warning photo proof list (admin)
+  GET  /api/admin/students/<username>  one student: info, every quiz
+                            attempted with marks, warning proof (admin)
+
+Students may log in with their PRN/user ID or their email address;
+the password is the same either way.
 """
 import os
 import re
@@ -136,10 +148,11 @@ def login():
     password = data.get("password") or ""
     role = (data.get("role") or "").strip().lower()
     if not username or not password:
-        return jsonify({"error": "Please enter your username and password."}), 400
+        return jsonify({"error": "Please enter your email or PRN / user ID "
+                        "and password."}), 400
     user = database.authenticate(username, password)
     if not user:
-        return jsonify({"error": "Invalid username or password."}), 401
+        return jsonify({"error": "Invalid email / PRN or password."}), 401
     if user.get("status") == "pending":
         return jsonify({"error": "Your account request is pending Admin "
                         "approval. You can log in after the Admin approves it."}), 403
@@ -185,8 +198,15 @@ def _validate_student_fields(data, email_required):
         return None, "Please enter a valid email address."
     if len(password) < 6:
         return None, "Password must be at least 6 characters."
+    branch = (data.get("branch") or "").strip()[:60]
+    class_name = (data.get("class_name") or data.get("class") or "").strip()[:60]
+    if not branch:
+        return None, "Please select the student's branch."
+    if not class_name:
+        return None, "Please select the student's class."
     return {"name": name, "username": username, "email": email or None,
-            "password": password}, None
+            "password": password, "branch": branch,
+            "class_name": class_name}, None
 
 
 def send_status_email(student, approved):
@@ -242,7 +262,8 @@ def signup():
     try:
         student = database.create_student(
             fields["username"], fields["password"], fields["name"],
-            email=fields["email"], status="pending")
+            email=fields["email"], status="pending",
+            branch=fields["branch"], class_name=fields["class_name"])
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     return jsonify({
@@ -252,7 +273,8 @@ def signup():
                    "status will be sent to your email if email is "
                    "configured on the server.",
         "student": {k: student[k] for k in
-                    ("username", "display_name", "email", "status")},
+                    ("username", "display_name", "email", "status",
+                     "branch", "class_name")},
     }), 201
 
 
@@ -266,7 +288,8 @@ def admin_create_student():
     try:
         student = database.create_student(
             fields["username"], fields["password"], fields["name"],
-            email=fields["email"], status="approved")
+            email=fields["email"], status="approved",
+            branch=fields["branch"], class_name=fields["class_name"])
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     return jsonify({"student": student,
@@ -367,11 +390,17 @@ def generate():
         # using the number of questions actually generated.
         timer = round(total_time / max(1, len(questions))) if total_time else 0
     timer = max(0, min(600, timer))
+    def _cohort(value):
+        value = (value or "").strip()[:60]
+        return None if value.lower() in ("", "all", "all branches",
+                                         "all classes") else value
     quiz_id = database.save_quiz(
         difficulty, questions, title=title,
         created_by=current_user()["username"],
         timer_per_question=timer,
         proctored=bool(data.get("proctored", True)),
+        branch=_cohort(data.get("branch")),
+        class_name=_cohort(data.get("class_name") or data.get("class")),
     )
     # The quiz is now published for students. Answers stay on the server.
     # The access code is returned only here and in the Admin's quiz list,
@@ -380,16 +409,22 @@ def generate():
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "created_at", "access_code")})
+                     "proctored", "created_at", "access_code",
+                     "branch", "class_name")})
 
 
 @app.get("/api/quizzes")
 @login_required("admin", "student")
 def quizzes():
     # Only the Admin's list includes each quiz's access code.
-    is_admin = current_user()["role"] == "admin"
+    user = current_user()
+    is_admin = user["role"] == "admin"
+    # Students only see quizzes scheduled for their Branch + Class
+    # (or for all students). Admin sees every quiz.
     return jsonify({"quizzes": database.list_quizzes(
-        include_access_code=is_admin)})
+        include_access_code=is_admin,
+        branch=user.get("branch"), class_name=user.get("class_name"),
+        filter_for_student=not is_admin)})
 
 
 @app.delete("/api/quizzes/<quiz_id>")
@@ -412,6 +447,18 @@ def delete_quiz(quiz_id):
                    f"longer see or attempt it. Past attempts "
                    f"({deleted['attempts_kept']}) are kept in history.",
     })
+
+
+def _cohort_error(quiz):
+    """403 if this quiz is scheduled for another Branch/Class."""
+    user = current_user()
+    if database.quiz_visible_to(quiz, user.get("branch"),
+                                user.get("class_name")):
+        return None
+    target = " / ".join(x for x in (quiz.get("branch"),
+                                     quiz.get("class_name")) if x)
+    return jsonify({"error": f"This quiz is scheduled for {target} "
+                    "students only."}), 403
 
 
 def _check_access_code(quiz):
@@ -439,6 +486,9 @@ def verify_quiz_code(quiz_id):
     quiz = database.get_quiz(quiz_id)
     if not quiz:
         return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
+    cohort = _cohort_error(quiz)
+    if cohort:
+        return cohort
     error, _code = _check_access_code(quiz)
     if error:
         return error
@@ -448,7 +498,7 @@ def verify_quiz_code(quiz_id):
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored")})
+                     "proctored", "branch", "class_name")})
 
 
 @app.post("/api/quizzes/<quiz_id>/start")
@@ -457,6 +507,9 @@ def start_quiz(quiz_id):
     quiz = database.get_quiz(quiz_id)
     if not quiz:
         return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
+    cohort = _cohort_error(quiz)
+    if cohort:
+        return cohort
     error, _code = _check_access_code(quiz)
     if error:
         return error
@@ -475,6 +528,7 @@ def start_quiz(quiz_id):
         "timer_per_question": quiz["timer_per_question"],
         "total_time_seconds": quiz["total_time_seconds"],
         "proctored": quiz["proctored"],
+        "branch": quiz["branch"], "class_name": quiz["class_name"],
         "questions": [{"question": q["question"], "options": q["options"]}
                       for q in quiz["questions"]],
     })
@@ -487,6 +541,9 @@ def submit():
     quiz = database.get_quiz(data.get("quiz_id", ""))
     if not quiz:
         return jsonify({"error": "Quiz not found. Please choose a quiz from the list."}), 404
+    cohort = _cohort_error(quiz)
+    if cohort:
+        return cohort
     if quiz["id"] not in (session.get("unlocked_quizzes") or []):
         return jsonify(
             {"error": "Please enter the quiz access code before starting this quiz."}), 403
@@ -500,6 +557,63 @@ def submit():
                           warnings=warnings,
                           auto_submitted=bool(data.get("auto_submitted")))
     return jsonify(result)
+
+
+# Snapshot proof is a small JPEG/PNG data URL captured in the browser
+# only at the moment a warning is detected. Cap its size server-side.
+_PHOTO_RE = re.compile(r"^data:image/(jpeg|png);base64,[A-Za-z0-9+/=]+$")
+_MAX_PHOTO_CHARS = 600_000
+
+
+@app.post("/api/warnings")
+@login_required("student")
+def report_warning():
+    """Store an invalid-activity warning with camera photo proof."""
+    data = request.get_json(silent=True) or {}
+    quiz = database.get_quiz(data.get("quiz_id", ""))
+    if not quiz:
+        return jsonify({"error": "Quiz not found."}), 404
+    cohort = _cohort_error(quiz)
+    if cohort:
+        return cohort
+    if quiz["id"] not in (session.get("unlocked_quizzes") or []):
+        return jsonify({"error": "Please enter the quiz access code "
+                        "before starting this quiz."}), 403
+    warning_type = (data.get("warning_type") or "warning").strip()[:60]
+    reason = (data.get("reason") or warning_type).strip()[:200]
+    photo = data.get("photo") or None
+    if photo is not None and (not isinstance(photo, str)
+                              or len(photo) > _MAX_PHOTO_CHARS
+                              or not _PHOTO_RE.match(photo)):
+        return jsonify({"error": "Invalid photo proof."}), 400
+    event_id = database.save_warning_event(
+        quiz["id"], current_user()["username"], warning_type, reason, photo)
+    if event_id is None:
+        return jsonify({"error": "Too many warning events for this quiz."}), 429
+    return jsonify({"status": "recorded", "warning_id": event_id,
+                    "has_photo": bool(photo)}), 201
+
+
+@app.get("/api/admin/warnings")
+@login_required("admin")
+def admin_warnings():
+    return jsonify({"warnings": database.list_warning_events(limit=100)})
+
+
+@app.get("/api/admin/students/<username>")
+@login_required("admin")
+def admin_student_detail(username):
+    """One student's info, every attempted quiz with marks, and proof."""
+    student = database.get_user(username)
+    if not student or student["role"] != "student":
+        return jsonify({"error": "Student not found."}), 404
+    return jsonify({
+        "student": student,
+        "attempts": database.recent_attempts(
+            limit=100, student=student["username"]),
+        "warnings": database.list_warning_events(
+            limit=100, student=student["username"]),
+    })
 
 
 @app.get("/api/history")
