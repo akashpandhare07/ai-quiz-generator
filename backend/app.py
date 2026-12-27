@@ -31,8 +31,18 @@ API:
   POST /api/submit          {quiz_id, answers, time_taken_seconds}
                             -> result + review (student)
   GET  /api/history         attempts (admin: all, student: own only)
+  POST /api/signup          {name, username, email, password} -> pending
+                            student account request for Admin approval
+  POST /api/admin/students  create an approved student (admin)
+  GET  /api/admin/students  all students + signup requests (admin)
+  POST /api/admin/signup-requests/<username>/approve|reject (admin)
+  POST /api/quizzes/<id>/verify-code  check access code, quiz meta only
+                            (student; questions need agree + start)
 """
 import os
+import re
+import smtplib
+from email.message import EmailMessage
 from functools import wraps
 
 from flask import Flask, jsonify, request, send_from_directory, session
@@ -124,9 +134,15 @@ def login():
     role = (data.get("role") or "").strip().lower()
     if not username or not password:
         return jsonify({"error": "Please enter your username and password."}), 400
-    user = database.verify_user(username, password)
+    user = database.authenticate(username, password)
     if not user:
         return jsonify({"error": "Invalid username or password."}), 401
+    if user.get("status") == "pending":
+        return jsonify({"error": "Your account request is pending Admin "
+                        "approval. You can log in after the Admin approves it."}), 403
+    if user.get("status") == "rejected":
+        return jsonify({"error": "Your account request was rejected by the "
+                        "Admin. Please contact the Admin."}), 403
     if role in ("admin", "student") and user["role"] != role:
         return jsonify(
             {"error": f"This account is not a {role} account. "
@@ -146,6 +162,153 @@ def logout():
 def me():
     return jsonify({"user": current_user()})
 
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _validate_student_fields(data, email_required):
+    name = (data.get("name") or data.get("display_name") or "").strip()[:120]
+    username = (data.get("username") or "").strip()[:80]
+    email = (data.get("email") or "").strip().lower()[:160]
+    password = data.get("password") or ""
+    if not name:
+        return None, "Please enter the student's full name."
+    if not username:
+        return None, "Please enter a user ID (PRN)."
+    if email_required and not email:
+        return None, "Please enter your email address."
+    if email and not EMAIL_RE.match(email):
+        return None, "Please enter a valid email address."
+    if len(password) < 6:
+        return None, "Password must be at least 6 characters."
+    return {"name": name, "username": username, "email": email or None,
+            "password": password}, None
+
+
+def send_status_email(student, approved):
+    """Email the student about approval/rejection if SMTP is configured.
+
+    Returns (notification_status, message). Never claims an email was
+    sent when it was not: without SMTP settings the status is stored as
+    not_sent_smtp_not_configured and shown to the Admin honestly.
+    Configure with SMTP_HOST, SMTP_PORT (default 587), SMTP_USERNAME,
+    SMTP_PASSWORD, SMTP_FROM (defaults to SMTP_USERNAME).
+    """
+    verdict = "approved" if approved else "not approved"
+    subject = f"AI Quiz Generator: your account was {verdict}"
+    body = (f"Hello {student['display_name']},\n\n"
+            f"Your student account ({student['username']}) for the AI Quiz "
+            f"Generator was {verdict} by the Admin.\n"
+            + ("You can now log in on the Student Login panel.\n"
+               if approved else
+               "Please contact the Admin if you think this is a mistake.\n"))
+    host = os.environ.get("SMTP_HOST")
+    if not host or not student.get("email"):
+        msg = ("Email not sent: SMTP is not configured on the server. "
+               "Please inform the student directly.")
+        return "not_sent_smtp_not_configured", msg
+    try:
+        mail = EmailMessage()
+        mail["Subject"] = subject
+        mail["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USERNAME", "")
+        mail["To"] = student["email"]
+        mail.set_content(body)
+        port = int(os.environ.get("SMTP_PORT", "587"))
+        with smtplib.SMTP(host, port, timeout=15) as smtp:
+            if os.environ.get("SMTP_USE_TLS", "1") != "0":
+                smtp.starttls()
+            if os.environ.get("SMTP_USERNAME"):
+                smtp.login(os.environ["SMTP_USERNAME"],
+                           os.environ.get("SMTP_PASSWORD", ""))
+            smtp.send_message(mail)
+    except Exception:
+        return ("failed",
+                "Email could not be sent (SMTP error). Please inform the "
+                "student directly.")
+    return "sent", f"Email sent to {student['email']}."
+
+
+@app.post("/api/signup")
+def signup():
+    """New student account request: pending until the Admin approves."""
+    fields, error = _validate_student_fields(
+        request.get_json(silent=True) or {}, email_required=True)
+    if error:
+        return jsonify({"error": error}), 400
+    try:
+        student = database.create_student(
+            fields["username"], fields["password"], fields["name"],
+            email=fields["email"], status="pending")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({
+        "status": "pending",
+        "message": "Account request sent to the Admin. You can log in "
+                   "after the Admin approves your account. The approval "
+                   "status will be sent to your email if email is "
+                   "configured on the server.",
+        "student": {k: student[k] for k in
+                    ("username", "display_name", "email", "status")},
+    }), 201
+
+
+@app.post("/api/admin/students")
+@login_required("admin")
+def admin_create_student():
+    fields, error = _validate_student_fields(
+        request.get_json(silent=True) or {}, email_required=False)
+    if error:
+        return jsonify({"error": error}), 400
+    try:
+        student = database.create_student(
+            fields["username"], fields["password"], fields["name"],
+            email=fields["email"], status="approved")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"student": student,
+                    "message": f"Student account created for {student['display_name']} "
+                               f"(user ID: {student['username']})."}), 201
+
+
+@app.get("/api/admin/students")
+@login_required("admin")
+def admin_students():
+    students = database.list_students()
+    return jsonify({
+        "students": students,
+        "pending_requests": [s for s in students if s["status"] == "pending"],
+    })
+
+
+@app.post("/api/admin/signup-requests/<username>/approve")
+@login_required("admin")
+def admin_approve_student(username):
+    return _decide_signup(username, approved=True)
+
+
+@app.post("/api/admin/signup-requests/<username>/reject")
+@login_required("admin")
+def admin_reject_student(username):
+    return _decide_signup(username, approved=False)
+
+
+def _decide_signup(username, approved):
+    student = database.set_student_status(
+        username, "approved" if approved else "rejected")
+    if not student:
+        return jsonify({"error": "No pending account request found for "
+                        "this user ID."}), 404
+    status, message = send_status_email(student, approved)
+    student = database.set_notification(username, status, message)
+    verdict = "approved" if approved else "rejected"
+    return jsonify({
+        "student": student,
+        "message": f"Account {verdict} for {student['display_name']} "
+                   f"({student['username']}). {message}",
+        "notification_status": status,
+        "notification_message": message,
+    })
 
 @app.get("/api/sample")
 @login_required("admin")
@@ -178,7 +341,9 @@ def generate():
         timer = int(data.get("timer_per_question", 0))
     except (TypeError, ValueError):
         timer = 0
-    timer = timer if timer in (0, 30, 60) else 0
+    # Admin sets seconds per question (0 = no timer). The student's total
+    # time is questions x seconds per question.
+    timer = max(0, min(600, timer))
     title = (data.get("title") or "").strip()[:120] or None
     if not notes:
         return jsonify({"error": "Please provide notes to generate a quiz."}), 400
@@ -211,21 +376,54 @@ def quizzes():
         include_access_code=is_admin)})
 
 
+def _check_access_code(quiz):
+    """Return (error_response, code); error_response is None if correct."""
+    code = database.normalize_access_code(
+        (request.get_json(silent=True) or {}).get("access_code"))
+    if not code:
+        return (jsonify({"error": "Please enter the quiz access code "
+                         "given by your Admin."}), 400), code
+    if code != database.normalize_access_code(quiz.get("access_code")):
+        return (jsonify({"error": "Incorrect quiz access code. Please "
+                         "check the code given by your Admin and try "
+                         "again."}), 403), code
+    return None, code
+
+
+@app.post("/api/quizzes/<quiz_id>/verify-code")
+@login_required("student")
+def verify_quiz_code(quiz_id):
+    """Check the access code and return quiz meta (no questions yet).
+
+    The student then reads the proctoring instructions and must agree
+    before /start returns the questions.
+    """
+    quiz = database.get_quiz(quiz_id)
+    if not quiz:
+        return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
+    error, _code = _check_access_code(quiz)
+    if error:
+        return error
+    unlocked = session.get("unlocked_quizzes") or []
+    if quiz_id not in unlocked:
+        session["unlocked_quizzes"] = unlocked + [quiz_id]
+    return jsonify({k: quiz[k] for k in
+                    ("quiz_id", "title", "difficulty", "question_count",
+                     "timer_per_question", "proctored")})
+
+
 @app.post("/api/quizzes/<quiz_id>/start")
 @login_required("student")
 def start_quiz(quiz_id):
     quiz = database.get_quiz(quiz_id)
     if not quiz:
         return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
-    code = database.normalize_access_code(
-        (request.get_json(silent=True) or {}).get("access_code"))
-    if not code:
-        return jsonify(
-            {"error": "Please enter the quiz access code given by your Admin."}), 400
-    if code != database.normalize_access_code(quiz.get("access_code")):
-        return jsonify(
-            {"error": "Incorrect quiz access code. Please check the code "
-                      "given by your Admin and try again."}), 403
+    error, _code = _check_access_code(quiz)
+    if error:
+        return error
+    if not (request.get_json(silent=True) or {}).get("agreed"):
+        return jsonify({"error": "Please read the quiz instructions and "
+                        "tick the agreement checkbox before starting."}), 400
     # Remember the unlock in the session so /api/submit cannot be used
     # for a quiz the student never unlocked with the correct code.
     unlocked = session.get("unlocked_quizzes") or []
@@ -253,8 +451,14 @@ def submit():
         return jsonify(
             {"error": "Please enter the quiz access code before starting this quiz."}), 403
     result = evaluate(quiz["questions"], data.get("answers") or [])
+    try:
+        warnings = int(data.get("warnings") or 0)
+    except (TypeError, ValueError):
+        warnings = 0
     database.save_attempt(quiz["id"], result, data.get("time_taken_seconds"),
-                          student=current_user()["username"])
+                          student=current_user()["username"],
+                          warnings=warnings,
+                          auto_submitted=bool(data.get("auto_submitted")))
     return jsonify(result)
 
 
@@ -263,9 +467,9 @@ def submit():
 def history():
     user = current_user()
     if user["role"] == "admin":
-        return jsonify({"attempts": database.recent_attempts(limit=20)})
+        return jsonify({"attempts": database.recent_attempts(limit=100)})
     return jsonify({"attempts": database.recent_attempts(
-        limit=20, student=user["username"])})
+        limit=50, student=user["username"])})
 
 
 if __name__ == "__main__":
