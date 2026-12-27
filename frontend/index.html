@@ -8,7 +8,7 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="logo">Q</span> AI Quiz Generator</div>
+  <div class="brand"><span class="logo">Q</span><span class="brand-text">AI Quiz Generator<small>Proctored Examination Portal</small></span></div>
   <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Checking server...</span>
   <span id="userBadge" class="user-badge hidden"></span>
   <button id="logoutBtn" class="ghost hidden" type="button">Logout</button>
@@ -16,6 +16,16 @@
 </header>
 
 <main class="container">
+  <datalist id="branchOptions">
+    <option value="CSE"></option><option value="IT"></option>
+    <option value="AI &amp; DS"></option><option value="ENTC"></option>
+    <option value="Electrical"></option><option value="Mechanical"></option>
+    <option value="Civil"></option>
+  </datalist>
+  <datalist id="classOptions">
+    <option value="FE"></option><option value="SE"></option>
+    <option value="TE"></option><option value="BE"></option>
+  </datalist>
   <section class="hero hidden" id="heroSection">
     <h1>AI Quiz Generator from Notes</h1>
     <p>The Admin adds notes and publishes a quiz with a unique access code. Students log in, enter the code given by the Admin, and attempt it in Proctored Mode.</p>
@@ -30,8 +40,8 @@
       <button type="button" data-role="student">Student Login</button>
     </div>
     <form id="loginForm" autocomplete="on">
-      <label class="field-label" for="username">Username</label>
-      <input id="username" class="text-input" type="text" autocomplete="username" placeholder="Enter username" required>
+      <label class="field-label" for="username" id="usernameLabel">Username / Email</label>
+      <input id="username" class="text-input" type="text" autocomplete="username" placeholder="Enter username or email" required>
       <label class="field-label" for="password">Password</label>
       <input id="password" class="text-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
       <p id="loginError" class="error hidden"></p>
@@ -48,6 +58,10 @@
       <input id="signupUsername" class="text-input" type="text" placeholder="Enter your PRN / user ID" required>
       <label class="field-label" for="signupEmail">Email</label>
       <input id="signupEmail" class="text-input" type="email" autocomplete="email" placeholder="Enter your email" required>
+      <label class="field-label" for="signupBranch">Branch</label>
+      <input id="signupBranch" class="text-input" type="text" list="branchOptions" placeholder="e.g. CSE" required>
+      <label class="field-label" for="signupClass">Class</label>
+      <input id="signupClass" class="text-input" type="text" list="classOptions" placeholder="e.g. TE" required>
       <label class="field-label" for="signupPassword">Password</label>
       <input id="signupPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Create a password (at least 6 characters)" required>
       <p id="signupError" class="error hidden"></p>
@@ -56,6 +70,9 @@
       <button id="hideSignupBtn" class="btn secondary big" type="button">Back to Login</button>
     </form>
   </section>
+
+  <!-- Panel navigation: only ONE panel is visible at a time. -->
+  <nav id="panelNav" class="panel-nav hidden" aria-label="Panels"></nav>
 
   <section id="studentSection" class="card hidden">
     <div class="row space"><h2>Available Quizzes</h2>
@@ -89,7 +106,8 @@
         <li>Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning.</li>
         <li>Copy, paste and right-click are disabled during the quiz.</li>
         <li><b>3 warnings will auto-submit your quiz.</b></li>
-        <li>Nothing is recorded or uploaded; the camera/microphone preview stays in your browser.</li>
+        <li><b>Photo proof:</b> if invalid activity is detected and a warning is given, one camera snapshot is captured at that moment and sent to the Admin as proof, with the warning type and time.</li>
+        <li>There is no continuous recording: snapshots are taken <b>only when a warning occurs</b>, and the live camera/microphone preview otherwise stays in your browser.</li>
       </ul>
     </div>
     <label class="agree-row">
@@ -131,6 +149,12 @@
         <small class="muted">Set the total time for the whole quiz, or set seconds per question above &mdash; both stay in sync.</small></div>
       <div><label>Shuffle Questions</label>
         <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
+      <div><label for="quizBranch">Schedule for Branch</label>
+        <input id="quizBranch" class="text-input" type="text" list="branchOptions" value="All Branches">
+        <small class="muted">Only students of this branch will see the quiz. Use All Branches for everyone.</small></div>
+      <div><label for="quizClass">Schedule for Class</label>
+        <input id="quizClass" class="text-input" type="text" list="classOptions" value="All Classes">
+        <small class="muted">Only students of this class will see the quiz. Use All Classes for everyone.</small></div>
       <div><label>Proctored Mode</label>
         <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
     </div>
@@ -138,7 +162,8 @@
     <p class="muted proctor-note">Proctored Mode: the quiz opens in fullscreen with a live camera and microphone preview.
     AI detection in the student's browser warns if a second person or a mobile phone is seen in the camera, or if no face is detected.
     Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning; 3 warnings auto-submit the quiz.
-    Copy, paste and right-click are disabled during the quiz. Nothing is recorded or uploaded.</p>
+    Copy, paste and right-click are disabled during the quiz. When a warning is detected, one camera snapshot is captured and
+    sent to you as photo proof (see Warning Proof); there is no continuous recording.</p>
     <p id="error" class="error hidden"></p>
     <div id="publishedMsg" class="success-box hidden"></div>
     <button id="generateBtn" class="btn primary big" type="button">Generate &amp; Publish Quiz</button>
@@ -165,6 +190,10 @@
       <input id="newStudentUsername" class="text-input" type="text" placeholder="e.g. 2125UCEM2050" required>
       <label class="field-label" for="newStudentEmail">Email (optional)</label>
       <input id="newStudentEmail" class="text-input" type="email" placeholder="student@example.com">
+      <label class="field-label" for="newStudentBranch">Branch</label>
+      <input id="newStudentBranch" class="text-input" type="text" list="branchOptions" placeholder="e.g. CSE" required>
+      <label class="field-label" for="newStudentClass">Class</label>
+      <input id="newStudentClass" class="text-input" type="text" list="classOptions" placeholder="e.g. TE" required>
       <label class="field-label" for="newStudentPassword">Password</label>
       <input id="newStudentPassword" class="text-input" type="text" placeholder="Set a password (at least 6 characters)" required>
       <p id="createStudentError" class="error hidden"></p>
@@ -189,7 +218,7 @@
         <span id="detectionStatus" class="muted">AI proctoring: starting detection...</span>
         <span id="audioStatus" class="muted">Audio: listening for loud sound...</span>
         <span class="mic-level"><span id="micLevelBar"></span></span>
-        <small class="muted">Live preview only. Nothing is recorded or uploaded.</small>
+        <small class="muted">Live preview. A snapshot is sent to the Admin as proof only if a warning is detected.</small>
       </div>
       <video id="cameraPreview" autoplay muted playsinline></video>
     </div>
@@ -223,11 +252,30 @@
   </section>
 
   <section id="historySection" class="card hidden">
-    <h2>Recent Attempts</h2>
+    <div class="row space"><h2 id="historyTitle">Recent Attempts</h2>
+      <button id="refreshHistoryBtn" class="btn secondary" type="button">Refresh</button></div>
     <div id="history"></div>
   </section>
+
+  <section id="adminWarningsSection" class="card hidden">
+    <div class="row space"><h2>Warning Photo Proof</h2>
+      <button id="refreshWarningsBtn" class="btn secondary" type="button">Refresh</button></div>
+    <p class="muted">Invalid activity detected during proctored quizzes. A camera snapshot is captured only at the moment a warning is given.</p>
+    <div id="warningProofList"></div>
+  </section>
+
+  <section id="studentDetailSection" class="card hidden">
+    <div class="row space"><h2 id="studentDetailTitle">Student Information</h2>
+      <button id="backToStudentsBtn" class="btn secondary" type="button">&#8592; Back to Students</button></div>
+    <div id="studentDetailInfo"></div>
+    <h3>Quizzes Attempted &amp; Marks</h3>
+    <div id="studentDetailAttempts"></div>
+    <h3>Warning Photo Proof</h3>
+    <div id="studentDetailWarnings"></div>
+  </section>
 </main>
+<footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=10"></script>
+<script src="/js/app.js?v=12"></script>
 </body>
 </html>
