@@ -1016,7 +1016,7 @@ $("signupForm").onsubmit = async (e) => {
 // Current password is always required (checked on the server); the new
 // password is optional - blank keeps the current one.
 function loadAdminSettings() {
-  if (!currentUser || currentUser.role !== "admin") return;
+  if (!isAdminUser()) return;
   $("adminSettingsCurrent").textContent = currentUser.username;
   $("adminSettingsUsername").value = currentUser.username;
   $("adminSettingsEmail").value = currentUser.email ||
@@ -1168,6 +1168,17 @@ function seenWarningId() {
   catch { return 0; }
 }
 function badgeText(n) { return n > 99 ? "99+" : String(n); }
+function isAdminUser() {
+  return !!currentUser &&
+    String(currentUser.role || "").trim().toLowerCase() === "admin";
+}
+// Keep the bell visible for every logged-in Admin. Re-synced on panel
+// changes and notification renders so a stale hidden class (e.g. from
+// a cached page/session restore) can never leave the Admin bell-less.
+function syncNotificationBell() {
+  const wrap = $("notifWrap");
+  if (wrap) wrap.classList.toggle("hidden", !isAdminUser());
+}
 function updateNavBadges() {
   const counts = { adminStudentsSection: notifCounts.pending_requests,
                    adminWarningsSection: notifCounts.new_warnings };
@@ -1183,6 +1194,7 @@ function updateNavBadges() {
   });
 }
 function renderNotifications() {
+  syncNotificationBell();
   const total = notifCounts.total || 0;
   $("notifBadge").textContent = badgeText(total);
   $("notifBadge").classList.toggle("hidden", total <= 0);
@@ -1202,7 +1214,7 @@ function renderNotifications() {
   updateNavBadges();
 }
 async function fetchNotifications() {
-  if (!currentUser || currentUser.role !== "admin") return;
+  if (!isAdminUser()) return;
   if (document.hidden) return; // no polling from a background tab
   try {
     const previousPending = notifCounts.pending_requests;
@@ -1290,6 +1302,7 @@ const DASHBOARD_PANELS = {
             ["studentSettingsSection", "Student Settings"]],
 };
 function showPanel(panelId) {
+  syncNotificationBell();
   currentPanelId = panelId;
   PANEL_IDS.forEach((id) => $(id).classList.toggle("hidden", id !== panelId));
   $("heroSection").classList.add("hidden");
@@ -1332,14 +1345,14 @@ function renderUserBadge() {
 }
 function showDashboard() {
   pendingQuiz = null;
-  const isAdmin = currentUser.role === "admin";
+  const isAdmin = isAdminUser();
   showPanel(isAdmin ? "inputSection" : "studentSection");
   renderUserBadge();
   $("userBadge").classList.remove("hidden");
   $("logoutBtn").classList.remove("hidden");
   // Notification bell is Admin-only; polling starts on login and
   // stops on logout (showLogin).
-  $("notifWrap").classList.toggle("hidden", !isAdmin);
+  syncNotificationBell();
   if (isAdmin) startNotificationPolling();
   else stopNotificationPolling();
   setStep(1);
@@ -1491,7 +1504,7 @@ async function loadQuizLists() {
   } catch (e) { showError(e.message); }
 }
 async function loadAdminStudents() {
-  if (!currentUser || currentUser.role !== "admin") return;
+  if (!isAdminUser()) return;
   try {
     const { students, pending_requests } = await api("/api/admin/students");
     $("pendingRequests").innerHTML = pending_requests.length
@@ -2470,7 +2483,7 @@ async function loadHistory() {
   if (!currentUser) return;
   try {
     const { attempts } = await api("/api/history");
-    const isAdmin = currentUser.role === "admin";
+    const isAdmin = isAdminUser();
     $("historyTitle").textContent =
       isAdmin ? "Student Attempts" : "My Previous Quizzes";
     $("history").innerHTML = attempts.length
@@ -2537,7 +2550,7 @@ function showWarningProofMsg(msg) {
   el.classList.toggle("hidden", !msg);
 }
 async function loadWarningProof() {
-  if (!currentUser || currentUser.role !== "admin") return;
+  if (!isAdminUser()) return;
   try {
     const { warnings } = await api("/api/admin/warnings");
     $("warningProofList").innerHTML = proofGrid(warnings, true);
