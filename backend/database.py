@@ -114,6 +114,10 @@ def init_db():
         _add_column_if_missing(conn, "users", "deleted_at", "TEXT")
         _add_column_if_missing(conn, "quizzes", "branch", "TEXT")
         _add_column_if_missing(conn, "quizzes", "class_name", "TEXT")
+        # Quiz schedule window (ISO 8601 UTC). NULL = no bound, so
+        # quizzes published before scheduling stay open at any time.
+        _add_column_if_missing(conn, "quizzes", "starts_at", "TEXT")
+        _add_column_if_missing(conn, "quizzes", "ends_at", "TEXT")
         # Remove the old seeded demo student (group members are kept).
         conn.execute("DELETE FROM users WHERE username = 'student'"
                      " AND role = 'student'")
@@ -395,23 +399,61 @@ def normalize_access_code(code):
     return f"{raw[:4]}-{raw[4:]}" if len(raw) == 8 else raw
 
 
+def parse_schedule_time(value):
+    """Parse an ISO 8601 date/time to an aware UTC datetime or None.
+
+    Accepts a trailing Z and explicit offsets; a value without an
+    offset is treated as UTC. Raises ValueError on bad input.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    text = str(value).strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def normalize_schedule_time(value):
+    parsed = parse_schedule_time(value)
+    return parsed.isoformat() if parsed else None
+
+
+def quiz_schedule_status(quiz, now=None):
+    """upcoming | live | ended | open (no window set)."""
+    starts = parse_schedule_time(quiz.get("starts_at"))
+    ends = parse_schedule_time(quiz.get("ends_at"))
+    if not starts and not ends:
+        return "open"
+    now = now or datetime.now(timezone.utc)
+    if starts and now < starts:
+        return "upcoming"
+    if ends and now > ends:
+        return "ended"
+    return "live"
+
+
 def save_quiz(difficulty, questions, title=None, created_by=None,
               timer_per_question=0, proctored=True, branch=None,
-              class_name=None):
+              class_name=None, starts_at=None, ends_at=None):
     quiz_id = uuid.uuid4().hex[:12]
     with _connect() as conn:
         access_code = _new_access_code(conn)
         conn.execute(
             "INSERT INTO quizzes (id, difficulty, questions, created_at, title,"
             " created_by, timer_per_question, proctored, access_code,"
-            " branch, class_name)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " branch, class_name, starts_at, ends_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (quiz_id, difficulty, json.dumps(questions),
              datetime.now(timezone.utc).isoformat(),
              title or f"Quiz ({difficulty.title()})", created_by,
              int(timer_per_question or 0), 1 if proctored else 0, access_code,
              (branch or "").strip() or None,
-             (class_name or "").strip() or None),
+             (class_name or "").strip() or None,
+             normalize_schedule_time(starts_at),
+             normalize_schedule_time(ends_at)),
         )
     return quiz_id
 
@@ -427,9 +469,12 @@ def _quiz_summary(row, include_access_code=False):
         * len(json.loads(row["questions"])),
         "proctored": bool(row["proctored"]),
         "branch": row["branch"], "class_name": row["class_name"],
+        "starts_at": row["starts_at"], "ends_at": row["ends_at"],
         "created_by": row["created_by"],
         "created_at": row["created_at"],
     }
+    summary["schedule_status"] = quiz_schedule_status(summary)
+    summary["is_open"] = summary["schedule_status"] in ("open", "live")
     # The access code is Admin-only: it is never sent to students, who
     # must receive it from the Admin and type it in to start the quiz.
     if include_access_code:

@@ -24,7 +24,11 @@ API:
   POST /api/analyze         {notes} -> content analysis (admin)
   POST /api/generate        {notes, title, difficulty, count, shuffle,
                              timer_per_question and/or total_time_seconds,
-                             proctored} -> published
+                             proctored, branch, class_name,
+                             starts_at, ends_at} -> published
+                             (starts_at/ends_at: optional ISO 8601
+                             schedule window; students can start only
+                             inside it, enforced on the server)
                              quiz summary (admin)
   GET  /api/quizzes         published quizzes (admin sees access codes,
                              student never does)
@@ -420,6 +424,19 @@ def generate():
         except (TypeError, ValueError):
             total_time = 0
     title = (data.get("title") or "").strip()[:120] or None
+    # Optional schedule window. The browser sends ISO 8601 (UTC);
+    # blank means open at any time (the previous behaviour).
+    try:
+        starts_at = database.normalize_schedule_time(
+            data.get("starts_at") or data.get("start_at"))
+        ends_at = database.normalize_schedule_time(
+            data.get("ends_at") or data.get("end_at"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Please enter a valid quiz start and "
+                        "end date/time."}), 400
+    if starts_at and ends_at and ends_at <= starts_at:
+        return jsonify({"error": "Quiz end date/time must be after the "
+                        "start date/time."}), 400
     if not notes:
         return jsonify({"error": "Please provide notes to generate a quiz."}), 400
     try:
@@ -442,6 +459,7 @@ def generate():
         proctored=bool(data.get("proctored", True)),
         branch=_cohort(data.get("branch")),
         class_name=_cohort(data.get("class_name") or data.get("class")),
+        starts_at=starts_at, ends_at=ends_at,
     )
     # The quiz is now published for students. Answers stay on the server.
     # The access code is returned only here and in the Admin's quiz list,
@@ -451,7 +469,8 @@ def generate():
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
                      "proctored", "created_at", "access_code",
-                     "branch", "class_name")})
+                     "branch", "class_name", "starts_at", "ends_at",
+                     "schedule_status", "is_open")})
 
 
 @app.get("/api/quizzes")
@@ -502,6 +521,28 @@ def _cohort_error(quiz):
                     "students only."}), 403
 
 
+def _schedule_error(quiz):
+    """403 if now is outside the quiz schedule window.
+
+    Students can see scheduled/upcoming (and ended) quizzes in their
+    list, but verify-code/start are blocked by the server until the
+    window opens and after it closes. A quiz already started inside
+    the window may still be submitted after the end time.
+    """
+    status = database.quiz_schedule_status(quiz)
+    if status in ("open", "live"):
+        return None
+    if status == "upcoming":
+        message = ("This quiz has not started yet. It is scheduled to "
+                   f"start at {quiz.get('starts_at')}.")
+    else:
+        message = ("This quiz has ended. It was scheduled to end at "
+                   f"{quiz.get('ends_at')}.")
+    return jsonify({"error": message, "schedule_status": status,
+                    "starts_at": quiz.get("starts_at"),
+                    "ends_at": quiz.get("ends_at")}), 403
+
+
 def _check_access_code(quiz):
     """Return (error_response, code); error_response is None if correct."""
     code = database.normalize_access_code(
@@ -530,6 +571,9 @@ def verify_quiz_code(quiz_id):
     cohort = _cohort_error(quiz)
     if cohort:
         return cohort
+    schedule = _schedule_error(quiz)
+    if schedule:
+        return schedule
     error, _code = _check_access_code(quiz)
     if error:
         return error
@@ -539,7 +583,9 @@ def verify_quiz_code(quiz_id):
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "branch", "class_name")})
+                     "proctored", "branch", "class_name",
+                     "starts_at", "ends_at", "schedule_status",
+                     "is_open")})
 
 
 @app.post("/api/quizzes/<quiz_id>/start")
@@ -551,6 +597,9 @@ def start_quiz(quiz_id):
     cohort = _cohort_error(quiz)
     if cohort:
         return cohort
+    schedule = _schedule_error(quiz)
+    if schedule:
+        return schedule
     error, _code = _check_access_code(quiz)
     if error:
         return error
@@ -570,6 +619,9 @@ def start_quiz(quiz_id):
         "total_time_seconds": quiz["total_time_seconds"],
         "proctored": quiz["proctored"],
         "branch": quiz["branch"], "class_name": quiz["class_name"],
+        "starts_at": quiz["starts_at"], "ends_at": quiz["ends_at"],
+        "schedule_status": quiz["schedule_status"],
+        "is_open": quiz["is_open"],
         "questions": [{"question": q["question"], "options": q["options"]}
                       for q in quiz["questions"]],
     })
