@@ -271,10 +271,10 @@ def add_cors(response):
     # storage). Warning snapshots are data: URLs; camera preview blob:.
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' https://cdn.jsdelivr.net; "
+        "script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; media-src 'self' blob:; "
-        "connect-src 'self' https://storage.googleapis.com "
+        "connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com "
         "https://tfhub.dev https://www.kaggle.com; "
         "worker-src 'self' blob:; font-src 'self' data:; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; "
