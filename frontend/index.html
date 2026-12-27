@@ -57,9 +57,33 @@
       <label class="field-label" for="password">Password</label>
       <input id="password" class="text-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
       <p id="loginError" class="error hidden"></p>
+      <p id="loginMsg" class="success hidden"></p>
       <button id="loginBtn" class="btn primary big" type="submit">Login as Admin</button>
+      <p class="muted center">
+        <button id="showForgotBtn" class="link-btn" type="button">Forgot password?</button></p>
     </form>
-    <p class="muted center">New student?
+    <form id="forgotForm" class="hidden" autocomplete="off">
+      <h3>Forgot Password</h3>
+      <p class="muted">Enter your username / PRN or registered email. A 6-digit code will be sent to the email registered with your account. The code is valid for 10 minutes.</p>
+      <label class="field-label" for="forgotIdentifier">Username / PRN or Registered Email</label>
+      <input id="forgotIdentifier" class="text-input" type="text" autocomplete="username" placeholder="Enter username / PRN or registered email" required>
+      <div id="forgotCodeStep" class="hidden">
+        <label class="field-label" for="forgotCode">6-Digit Code from Email</label>
+        <input id="forgotCode" class="text-input code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="Enter 6-digit code">
+        <label class="field-label" for="forgotNewPassword">New Password</label>
+        <input id="forgotNewPassword" class="text-input" type="password" autocomplete="new-password" placeholder="New password (at least 8 characters)">
+        <label class="field-label" for="forgotConfirmPassword">Confirm New Password</label>
+        <input id="forgotConfirmPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Type the new password again">
+      </div>
+      <p id="forgotError" class="error hidden"></p>
+      <p id="forgotMsg" class="success hidden"></p>
+      <button id="forgotSendBtn" class="btn primary big" type="submit">Send Code to Email</button>
+      <button id="forgotResetBtn" class="btn primary big hidden" type="button">Verify Code &amp; Set New Password</button>
+      <p class="muted center hidden" id="forgotResendRow">Did not get the code?
+        <button id="forgotResendBtn" class="link-btn" type="button">Send again</button></p>
+      <button id="hideForgotBtn" class="btn secondary big" type="button">Back to Login</button>
+    </form>
+    <p class="muted center" id="signupPrompt">New student?
       <button id="showSignupBtn" class="link-btn" type="button">Create account</button></p>
     <form id="signupForm" class="hidden" autocomplete="on">
       <h3>Create Student Account</h3>
@@ -447,6 +471,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=4"></script>
-<script src="/js/app.js?v=30"></script>
+<script src="/js/app.js?v=31"></script>
 </body>
 </html>
