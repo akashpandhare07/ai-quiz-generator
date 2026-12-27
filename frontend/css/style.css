@@ -26,3 +26,13 @@ select{width:100%;padding:11px;border:1px solid var(--border);border-radius:10px
 table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px solid var(--border);text-align:left}
 @media(max-width:640px){.hero h1{font-size:29px}.topbar{padding:12px 16px}}
 @media print{.topbar,.hero,#inputSection,#quizSection,#historySection,.result-head+.row{display:none}}
+.proctor-note{font-size:14px;line-height:1.6}
+.proctor-bar{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:14px 16px;margin:14px 0;flex-wrap:wrap}
+.proctor-info{display:flex;flex-direction:column;gap:6px;font-size:14px}
+.proctor-badge{font-weight:800;color:var(--accent)}
+.warning-count{font-weight:800;color:var(--bad)}
+#cameraPreview{width:176px;height:132px;object-fit:cover;border-radius:12px;background:#000;border:2px solid var(--accent);transform:scaleX(-1)}
+.mic-level{display:block;width:160px;height:8px;background:var(--border);border-radius:99px;overflow:hidden}
+#micLevelBar{display:block;height:100%;width:0;background:var(--ok);transition:width .12s}
+.proctor-warning{background:rgba(220,38,38,.12);border:1.5px solid var(--bad);color:var(--bad);font-weight:700;border-radius:12px;padding:13px 16px;line-height:1.5}
+#quizSection.proctored{user-select:none;-webkit-user-select:none}
