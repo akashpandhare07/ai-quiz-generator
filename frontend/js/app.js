@@ -6,6 +6,160 @@ const $ = (id) => document.getElementById(id);
 let difficulty = "medium", quiz = null, current = 0, answers = [];
 let timerId = null, secondsLeft = 0, startedAt = 0, lastResult = null;
 
+// ---- Proctored mode -------------------------------------------------------
+// Live camera/microphone preview only: nothing is recorded or uploaded.
+const MAX_WARNINGS = 3;
+const proctor = {
+  enabled: false, active: false, warnings: 0, away: false,
+  stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
+};
+
+function updateProctorUI() {
+  $("warningCount").textContent = `Warnings: ${proctor.warnings} / ${MAX_WARNINGS}`;
+}
+function showProctorNotice(msg) {
+  $("proctorWarning").textContent = msg;
+  $("proctorWarning").classList.remove("hidden");
+}
+function addWarning(reason) {
+  if (!proctor.active) return;
+  proctor.warnings++;
+  updateProctorUI();
+  if (proctor.warnings >= MAX_WARNINGS) {
+    proctor.autoSubmitted = true;
+    showProctorNotice(`Warning ${proctor.warnings}/${MAX_WARNINGS}: ${reason}. ` +
+      "Maximum warnings reached. Your quiz is being auto-submitted.");
+    submitQuiz();
+  } else {
+    showProctorNotice(`Warning ${proctor.warnings}/${MAX_WARNINGS}: ${reason}. ` +
+      `The quiz will auto-submit at ${MAX_WARNINGS} warnings.`);
+  }
+}
+function blockAction(e) {
+  if (!proctor.active) return;
+  e.preventDefault();
+  showProctorNotice("Copy, paste and right-click are disabled in Proctored Mode.");
+}
+document.addEventListener("contextmenu", blockAction);
+document.addEventListener("copy", blockAction);
+document.addEventListener("cut", blockAction);
+document.addEventListener("paste", blockAction);
+document.addEventListener("keydown", (e) => {
+  if (!proctor.active) return;
+  if ((e.ctrlKey || e.metaKey) && ["c", "v", "x", "u", "p"].includes(e.key.toLowerCase())) {
+    blockAction(e);
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!proctor.active) return;
+  if (document.hidden) {
+    if (!proctor.away) { proctor.away = true; addWarning("Tab switch detected"); }
+  } else {
+    proctor.away = false;
+  }
+});
+window.addEventListener("blur", () => {
+  if (!proctor.active || proctor.away) return;
+  proctor.away = true;
+  addWarning("Quiz window lost focus");
+});
+window.addEventListener("focus", () => { proctor.away = false; });
+document.addEventListener("fullscreenchange", () => {
+  if (!proctor.active) return;
+  if (!document.fullscreenElement) addWarning("Fullscreen was exited");
+});
+
+async function startCameraMic() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("cameraStatus").textContent = "Camera: not available in this browser";
+    $("micStatus").textContent = "Microphone: not available in this browser";
+    addWarning("Camera and microphone are not available");
+    return;
+  }
+  try {
+    proctor.stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+  } catch {
+    $("cameraStatus").textContent = "Camera: access denied / off";
+    $("micStatus").textContent = "Microphone: access denied / off";
+    addWarning("Camera/microphone access was denied or the devices are off");
+    return;
+  }
+  if (!proctor.active) { stopCameraMic(); return; }
+  const video = $("cameraPreview");
+  video.srcObject = proctor.stream;
+  const vTrack = proctor.stream.getVideoTracks()[0];
+  const aTrack = proctor.stream.getAudioTracks()[0];
+  $("cameraStatus").textContent = vTrack ? "Camera: On" : "Camera: not found";
+  $("micStatus").textContent = aTrack ? "Microphone: On" : "Microphone: not found";
+  if (!vTrack) addWarning("Camera was not found");
+  if (!aTrack) addWarning("Microphone was not found");
+  if (vTrack) {
+    vTrack.onended = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off"); };
+    vTrack.onmute = () => { $("cameraStatus").textContent = "Camera: Off"; addWarning("Camera was turned off"); };
+    vTrack.onunmute = () => { $("cameraStatus").textContent = "Camera: On"; };
+  }
+  if (aTrack) {
+    aTrack.onended = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off"); };
+    aTrack.onmute = () => { $("micStatus").textContent = "Microphone: Off"; addWarning("Microphone was turned off"); };
+    aTrack.onunmute = () => { $("micStatus").textContent = "Microphone: On"; };
+    startMicLevel(proctor.stream);
+  }
+}
+function startMicLevel(stream) {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    proctor.audioCtx = new Ctx();
+    const analyser = proctor.audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    proctor.audioCtx.createMediaStreamSource(stream).connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    proctor.micTimer = setInterval(() => {
+      analyser.getByteTimeDomainData(data);
+      let peak = 0;
+      data.forEach((v) => { peak = Math.max(peak, Math.abs(v - 128)); });
+      $("micLevelBar").style.width = `${Math.min(100, peak * 2)}%`;
+    }, 120);
+  } catch { /* level meter is optional */ }
+}
+function stopCameraMic() {
+  clearInterval(proctor.micTimer); proctor.micTimer = null;
+  if (proctor.audioCtx) { proctor.audioCtx.close().catch(() => {}); proctor.audioCtx = null; }
+  if (proctor.stream) {
+    proctor.stream.getTracks().forEach((t) => { t.onended = t.onmute = t.onunmute = null; t.stop(); });
+    proctor.stream = null;
+  }
+  $("cameraPreview").srcObject = null;
+  $("micLevelBar").style.width = "0";
+}
+async function startProctor() {
+  proctor.enabled = $("proctored").value === "1";
+  proctor.warnings = 0; proctor.away = false; proctor.autoSubmitted = false;
+  $("proctorWarning").classList.add("hidden");
+  $("proctorBar").classList.toggle("hidden", !proctor.enabled);
+  $("quizSection").classList.toggle("proctored", proctor.enabled);
+  if (!proctor.enabled) return;
+  proctor.active = true;
+  updateProctorUI();
+  $("cameraStatus").textContent = "Camera: starting...";
+  $("micStatus").textContent = "Microphone: starting...";
+  try {
+    await document.documentElement.requestFullscreen();
+  } catch {
+    showProctorNotice("Fullscreen could not be started. Please keep this tab in focus during the quiz.");
+  }
+  startCameraMic();
+}
+function stopProctor() {
+  const wasActive = proctor.active;
+  proctor.active = false;
+  stopCameraMic();
+  $("quizSection").classList.remove("proctored");
+  if (wasActive && document.fullscreenElement && document.exitFullscreen) {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+
 async function api(path, options = {}) {
   const res = await fetch(API + path, {
     headers: { "Content-Type": "application/json" }, ...options,
@@ -79,12 +233,12 @@ $("generateBtn").onclick = async () => {
       count: Number($("count").value), shuffle: $("shuffle").value === "1",
     })});
     answers = Array(quiz.questions.length).fill(null);
-    current = 0; startedAt = Date.now(); showError("");
+    current = 0; startedAt = Date.now(); submitting = false; showError("");
     $("inputSection").classList.add("hidden");
     $("resultSection").classList.add("hidden");
     $("quizSection").classList.remove("hidden");
     $("quizTitle").textContent = `Quiz (${quiz.difficulty})`;
-    setStep(1); startTimer(); renderQuestion();
+    setStep(1); startTimer(); renderQuestion(); startProctor();
   } catch (e) { showError(e.message); }
 };
 
@@ -134,8 +288,13 @@ $("submitBtn").onclick = () => {
   submitQuiz();
 };
 
+let submitting = false;
 async function submitQuiz() {
+  if (submitting || !quiz) return;
+  submitting = true;
   clearInterval(timerId);
+  const warnings = proctor.warnings, autoSubmitted = proctor.autoSubmitted, wasProctored = proctor.enabled;
+  stopProctor();
   try {
     lastResult = await api("/api/submit", { method: "POST", body: JSON.stringify({
       quiz_id: quiz.quiz_id, answers,
@@ -144,23 +303,34 @@ async function submitQuiz() {
     $("quizSection").classList.add("hidden");
     $("resultSection").classList.remove("hidden");
     setStep(2);
+    window.scrollTo({ top: 0, behavior: "smooth" });
     $("scorePercent").textContent = `${lastResult.percentage}%`;
     $("scoreGrade").textContent = `Grade ${lastResult.grade}`;
     $("scoreSummary").innerHTML =
       `Correct: <b>${lastResult.correct}</b><br>Wrong: <b>${lastResult.wrong}</b><br>` +
-      `Skipped: <b>${lastResult.skipped}</b><br>Total Questions: <b>${lastResult.total}</b>`;
+      `Skipped: <b>${lastResult.skipped}</b><br>Total Questions: <b>${lastResult.total}</b>` +
+      (wasProctored ? `<br>Proctoring warnings: <b>${warnings} / ${MAX_WARNINGS}</b>` : "") +
+      (autoSubmitted ? `<br><b>Auto-submitted: maximum proctoring warnings reached.</b>` : "");
     $("review").innerHTML = lastResult.review.map((r, i) =>
       `<div class="review-item ${r.status}"><p><b>Q${i + 1}.</b> ${r.question}</p>
        <p>Your answer: <b>${r.selected || "Not attempted"}</b></p>
        <p>Correct answer: <b>${r.correct_answer}</b></p></div>`).join("");
     loadHistory();
-  } catch (e) { alert(e.message); }
+  } catch (e) { submitting = false; alert(e.message); }
 }
 
-$("retryBtn").onclick = () => {
+function goHome() {
+  clearInterval(timerId);
+  stopProctor();
+  quiz = null; answers = []; current = 0; lastResult = null;
   $("resultSection").classList.add("hidden");
-  $("inputSection").classList.remove("hidden"); setStep(0);
-};
+  $("quizSection").classList.add("hidden");
+  $("inputSection").classList.remove("hidden");
+  showError(""); setStep(0);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+$("retryBtn").onclick = goHome;
+$("homeBtnTop").onclick = goHome;
 $("printBtn").onclick = () => window.print();
 $("downloadBtn").onclick = () => {
   if (!lastResult) return;
