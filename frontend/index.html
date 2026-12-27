@@ -11,6 +11,28 @@
   <div class="brand"><span class="logo">Q</span><span class="brand-text">AI Quiz Generator<small>Proctored Examination Portal</small></span></div>
   <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Checking server...</span>
   <span id="userBadge" class="user-badge hidden"></span>
+  <span class="notif-wrap hidden" id="notifWrap">
+    <button id="notifBtn" class="ghost notif-btn" type="button"
+      aria-label="Notifications" aria-haspopup="true" aria-expanded="false"
+      title="Notifications">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round"
+        stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+      <span id="notifBadge" class="notif-badge hidden">0</span>
+    </button>
+    <span id="notifDropdown" class="notif-dropdown hidden" role="menu">
+      <span class="notif-title">Notifications</span>
+      <button type="button" class="notif-item" data-notif-panel="adminStudentsSection">
+        <span>New account requests</span>
+        <span class="notif-count" id="notifRequestsCount">0</span>
+      </button>
+      <button type="button" class="notif-item" data-notif-panel="adminWarningsSection">
+        <span>New warnings</span>
+        <span class="notif-count" id="notifWarningsCount">0</span>
+      </button>
+      <span class="notif-empty hidden" id="notifEmpty">No new notifications.</span>
+    </span>
+  </span>
   <button id="logoutBtn" class="ghost hidden" type="button">Logout</button>
   <button id="themeBtn" class="ghost" type="button">Dark</button></div>
 </header>
@@ -378,6 +400,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=20"></script>
+<script src="/js/app.js?v=21"></script>
 </body>
 </html>
