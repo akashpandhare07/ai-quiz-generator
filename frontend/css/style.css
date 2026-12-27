@@ -240,4 +240,4 @@ button.palette-dot{cursor:pointer;font:inherit;border:1.5px solid var(--border)}
 .advanced-options summary::-webkit-details-marker{display:none}
 .advanced-options summary::after{content:"\25BE";float:right;color:var(--muted)}
 .advanced-options[open] summary::after{content:"\25B4"}
-.proctor-checklist{position:static;max-height:none;box-shadow:none}
+.proctor-field{grid-column:1/-1}.proctor-checklist{position:static!important;max-height:none;overflow:visible;box-shadow:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:2px 14px;margin:8px 0}
