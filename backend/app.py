@@ -1020,6 +1020,17 @@ def analyze():
     return jsonify(analyze_notes(notes))
 
 
+def _proctor_options_from(data, proctored):
+    """(options, error) from an Admin checklist payload."""
+    if "proctor_options" not in data or data.get("proctor_options") is None:
+        return database.normalize_proctor_options(None), None
+    options = database.normalize_proctor_options(data.get("proctor_options"))
+    if proctored and not options:
+        return None, (jsonify({"error": "Select at least one proctoring "
+                              "check, or turn Proctored Mode Off."}), 400)
+    return options, None
+
+
 @app.post("/api/generate")
 @login_required("admin")
 def generate():
@@ -1082,6 +1093,10 @@ def generate():
         per_question_timer = timer > 0
     if not per_question_timer:
         timer = 0
+    proctor_options, proctor_error = _proctor_options_from(
+        data, bool(data.get("proctored", True)))
+    if proctor_error:
+        return proctor_error
     def _cohort(value):
         # Checklist dropdown sends a list; older clients send one string.
         # "All Branches"/"All Classes" (or empty) means everyone.
@@ -1097,6 +1112,7 @@ def generate():
         starts_at=starts_at, ends_at=ends_at,
         allow_previous=bool(data.get("allow_previous", False)),
         per_question_timer=bool(per_question_timer),
+        proctor_options=proctor_options,
     )
     # The quiz is now published for students. Answers stay on the server.
     # The access code is returned only here and in the Admin's quiz list,
@@ -1105,11 +1121,11 @@ def generate():
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "allow_previous", "per_question_timer",
+                     "proctored", "proctor_options", "allow_previous", "per_question_timer",
                      "created_at", "access_code",
                      "branch", "branches", "class_name", "classes",
                      "starts_at", "ends_at", "schedule_status",
-                     "is_open")})
+                     "is_open", "rescheduled_for_you")})
 
 
 @app.get("/api/quizzes")
@@ -1149,6 +1165,136 @@ def delete_quiz(quiz_id):
     })
 
 
+@app.put("/api/quizzes/<quiz_id>")
+@login_required("admin")
+def edit_quiz(quiz_id):
+    """Admin edits a published quiz's title/settings/schedule/code.
+
+    Questions themselves are not changed (publish a new quiz for
+    different questions) and submitted attempts are untouched.
+    """
+    data = request.get_json(silent=True) or {}
+    title = (data.get("title") or "").strip()[:120]
+    if not title:
+        return jsonify({"error": "Quiz title cannot be empty."}), 400
+    difficulty = data.get("difficulty", "medium")
+    if difficulty not in ("easy", "medium", "hard"):
+        return jsonify({"error": "Difficulty must be easy, medium or hard."}), 400
+    try:
+        timer = int(data.get("timer_per_question") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Seconds per question must be a number."}), 400
+    if timer < 0 or timer > 600:
+        return jsonify({"error": "Seconds per question must be between "
+                        "0 and 600."}), 400
+    try:
+        starts_at = database.normalize_schedule_time(data.get("starts_at"))
+        ends_at = database.normalize_schedule_time(data.get("ends_at"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Please enter a valid quiz start and "
+                        "end date/time."}), 400
+    if starts_at and ends_at and ends_at <= starts_at:
+        return jsonify({"error": "Quiz end date/time must be after the "
+                        "start date/time."}), 400
+    regenerate = bool(data.get("regenerate_access_code"))
+    access_code = None
+    if not regenerate and data.get("access_code"):
+        access_code = database.normalize_access_code(data["access_code"])
+        if len(access_code) != 9 or not access_code.replace("-", "").isalnum():
+            return jsonify({"error": "Access code must be 8 letters/"
+                            "numbers, e.g. AB3D-EF7H."}), 400
+    proctor_options, proctor_error = _proctor_options_from(
+        data, bool(data.get("proctored", True)))
+    if proctor_error:
+        return proctor_error
+    try:
+        quiz = database.update_quiz(
+            quiz_id, title=title, difficulty=difficulty,
+            timer_per_question=timer,
+            per_question_timer=bool(data.get("per_question_timer", timer > 0)),
+            proctored=bool(data.get("proctored", True)),
+            allow_previous=bool(data.get("allow_previous", False)),
+            branch=data.get("branches", data.get("branch")),
+            class_name=data.get("classes",
+                                data.get("class_name") or data.get("class")),
+            starts_at=starts_at, ends_at=ends_at,
+            access_code=access_code,
+            regenerate_access_code=regenerate,
+            proctor_options=proctor_options)
+    except database.AccessCodeTakenError:
+        return jsonify({"error": "That access code is already used by "
+                        "another quiz. Please choose a different code."}), 409
+    if not quiz:
+        return jsonify({"error": "Quiz not found. It may already be deleted."}), 404
+    quiz["message"] = (f"Quiz updated: {quiz['title']}. "
+                       f"Access code: {quiz['access_code']}")
+    return jsonify(quiz)
+
+
+@app.get("/api/admin/quizzes/<quiz_id>/reschedules")
+@login_required("admin")
+def quiz_reschedules(quiz_id):
+    if not database.get_quiz_meta(quiz_id):
+        return jsonify({"error": "Quiz not found."}), 404
+    return jsonify({"reschedules": database.list_student_schedules(quiz_id)})
+
+
+@app.post("/api/admin/quizzes/<quiz_id>/reschedule")
+@login_required("admin")
+def reschedule_quiz(quiz_id):
+    """Reschedule a quiz for ONE student (personal window + retake).
+
+    The personal window overrides the global schedule and the
+    Branch/Class targeting for that student only. Blank start/end
+    means open at any time for them. allow_retake resets their
+    previous attempt (kept in Admin history, marked reset) so they
+    can attempt once again.
+    """
+    data = request.get_json(silent=True) or {}
+    student_id = (data.get("student") or "").strip()
+    if not student_id:
+        return jsonify({"error": "Please enter the student's username "
+                        "(User ID / PRN)."}), 400
+    student = database.get_user(student_id)
+    if (not student or student["role"] != "student"
+            or student.get("status") != "approved"):
+        return jsonify({"error": "Approved student not found. Please "
+                        "check the username (User ID / PRN)."}), 404
+    try:
+        starts_at = database.normalize_schedule_time(data.get("starts_at"))
+        ends_at = database.normalize_schedule_time(data.get("ends_at"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Please enter a valid start and end "
+                        "date/time."}), 400
+    if starts_at and ends_at and ends_at <= starts_at:
+        return jsonify({"error": "End date/time must be after the "
+                        "start date/time."}), 400
+    result = database.reschedule_quiz_for_student(
+        quiz_id, student["username"], starts_at, ends_at,
+        allow_retake=bool(data.get("allow_retake")),
+        created_by=current_user()["username"])
+    if not result:
+        return jsonify({"error": "Quiz not found. It may already be deleted."}), 404
+    schedule, attempts_reset = result
+    name = student.get("display_name") or student["username"]
+    message = f"Quiz rescheduled for {name} ({student['username']})."
+    if attempts_reset:
+        message += (f" Previous attempt reset ({attempts_reset}) - "
+                    "they can attempt the quiz once again.")
+    return jsonify({"status": "rescheduled", "schedule": schedule,
+                    "attempts_reset": attempts_reset, "message": message})
+
+
+@app.delete("/api/admin/quizzes/<quiz_id>/reschedule/<student>")
+@login_required("admin")
+def delete_quiz_reschedule(quiz_id, student):
+    if not database.delete_student_schedule(quiz_id, student):
+        return jsonify({"error": "Reschedule not found for that student."}), 404
+    return jsonify({"status": "deleted",
+                    "message": f"Reschedule removed for {student}. "
+                               "The normal quiz schedule applies again."})
+
+
 def _submitted_error(quiz):
     """409 if this student already submitted this quiz (one attempt)."""
     attempt = database.get_student_attempt(
@@ -1167,6 +1313,8 @@ def _submitted_error(quiz):
 def _cohort_error(quiz):
     """403 if this quiz is scheduled for another Branch/Class."""
     user = current_user()
+    if quiz.get("rescheduled_for_you"):
+        return None
     if database.quiz_visible_to(quiz, user.get("branch"),
                                 user.get("class_name")):
         return None
@@ -1227,7 +1375,7 @@ def verify_quiz_code(quiz_id):
     The student then reads the proctoring instructions and must agree
     before /start returns the questions.
     """
-    quiz = database.get_quiz_meta(quiz_id)
+    quiz = database.get_quiz_meta(quiz_id, student=current_user()["username"])
     if not quiz:
         return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
     cohort = _cohort_error(quiz)
@@ -1248,16 +1396,16 @@ def verify_quiz_code(quiz_id):
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "allow_previous", "per_question_timer",
+                     "proctored", "proctor_options", "allow_previous", "per_question_timer",
                      "branch", "branches", "class_name", "classes",
                      "starts_at", "ends_at", "schedule_status",
-                     "is_open")})
+                     "is_open", "rescheduled_for_you")})
 
 
 @app.post("/api/quizzes/<quiz_id>/start")
 @login_required("student")
 def start_quiz(quiz_id):
-    quiz = database.get_quiz(quiz_id)
+    quiz = database.get_quiz(quiz_id, student=current_user()["username"])
     if not quiz:
         return jsonify({"error": "Quiz not found. Please refresh the quiz list."}), 404
     cohort = _cohort_error(quiz)
@@ -1287,6 +1435,7 @@ def start_quiz(quiz_id):
         "timer_per_question": quiz["timer_per_question"],
         "total_time_seconds": quiz["total_time_seconds"],
         "proctored": quiz["proctored"],
+        "proctor_options": quiz.get("proctor_options"),
         "allow_previous": quiz["allow_previous"],
         "per_question_timer": quiz["per_question_timer"],
         "branch": quiz["branch"], "branches": quiz["branches"],
@@ -1294,6 +1443,7 @@ def start_quiz(quiz_id):
         "starts_at": quiz["starts_at"], "ends_at": quiz["ends_at"],
         "schedule_status": quiz["schedule_status"],
         "is_open": quiz["is_open"],
+        "rescheduled_for_you": quiz.get("rescheduled_for_you", False),
         "questions": [{"question": q["question"], "options": q["options"]}
                       for q in quiz["questions"]],
     })
@@ -1303,7 +1453,8 @@ def start_quiz(quiz_id):
 @login_required("student")
 def submit():
     data = request.get_json(silent=True) or {}
-    quiz = database.get_quiz(data.get("quiz_id", ""))
+    quiz = database.get_quiz(data.get("quiz_id", ""),
+                             student=current_user()["username"])
     if not quiz:
         return jsonify({"error": "Quiz not found. Please choose a quiz from the list."}), 404
     cohort = _cohort_error(quiz)
@@ -1349,7 +1500,8 @@ _MAX_PHOTO_CHARS = 250_000
 def report_warning():
     """Store an invalid-activity warning with camera photo proof."""
     data = request.get_json(silent=True) or {}
-    quiz = database.get_quiz_meta(data.get("quiz_id", ""))
+    quiz = database.get_quiz_meta(data.get("quiz_id", ""),
+                                  student=current_user()["username"])
     if not quiz:
         return jsonify({"error": "Quiz not found."}), 404
     cohort = _cohort_error(quiz)
@@ -1362,6 +1514,25 @@ def report_warning():
         return jsonify({"error": "Please enter the quiz access code "
                         "before starting this quiz."}), 403
     warning_type = (data.get("warning_type") or "warning").strip()[:60]
+    # Only checks the Admin selected for this quiz may warn; a
+    # warning for an unselected check is rejected, not stored.
+    option_for_type = {
+        "phone": "phone_detection", "second-person": "second_person",
+        "no-face": "no_face", "loud-audio": "loud_audio",
+        "tab-switch": "tab_switch", "window-blur": "tab_switch",
+        "fullscreen-exit": "fullscreen", "look-away": "look_away",
+        "low-light": "low_light", "multiple-tabs": "multiple_tabs",
+        "screenshot": "screenshot", "headphones": "headphones",
+    }
+    if warning_type.startswith("camera"):
+        option_for_type[warning_type] = "camera"
+    if warning_type.startswith("microphone"):
+        option_for_type[warning_type] = "microphone"
+    selected = quiz.get("proctor_options") or []
+    if not quiz.get("proctored") or \
+            option_for_type.get(warning_type) not in selected:
+        return jsonify({"error": "That proctoring check is not "
+                        "enabled for this quiz."}), 403
     reason = (data.get("reason") or warning_type).strip()[:200]
     photo = data.get("photo") or None
     if photo is not None and (not isinstance(photo, str)

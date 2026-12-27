@@ -164,11 +164,18 @@ def init_db():
         _add_column_if_missing(conn, "quizzes", "created_by", "TEXT")
         _add_column_if_missing(conn, "quizzes", "timer_per_question", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "quizzes", "proctored", "INTEGER DEFAULT 1")
+        # Admin proctoring checklist (JSON list). NULL = legacy quiz,
+        # all checks on (the previous behaviour).
+        _add_column_if_missing(conn, "quizzes", "proctor_options", "TEXT")
         _add_column_if_missing(conn, "quizzes", "access_code", "TEXT")
         # Soft delete: a deleted quiz disappears for students/Admin list
         # and can no longer be started, but past attempts stay in history.
         _add_column_if_missing(conn, "quizzes", "deleted_at", "TEXT")
         _add_column_if_missing(conn, "attempts", "student", "TEXT")
+        # Admin reschedule/retake: a reset attempt stays in Admin
+        # history (marked reset) but no longer counts as the student's
+        # one attempt, so they can attempt the quiz once again.
+        _add_column_if_missing(conn, "attempts", "reset_at", "TEXT")
         _add_column_if_missing(conn, "attempts", "warnings", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "attempts", "auto_submitted", "INTEGER DEFAULT 0")
         # Student signup / Admin approval columns. Existing accounts are
@@ -252,6 +259,22 @@ def init_db():
         _add_column_if_missing(
             conn, "password_reset_codes", "purpose",
             "TEXT DEFAULT 'forgot'")
+        # Per-student quiz reschedule: the Admin can give ONE student
+        # a personal start/end window for a quiz (e.g. they missed
+        # the class window). It overrides the quiz's global schedule
+        # and Branch/Class targeting for that student only; NULL
+        # bounds mean open at any time for that student.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS quiz_student_schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quiz_id TEXT NOT NULL,
+                student TEXT NOT NULL,
+                starts_at TEXT,
+                ends_at TEXT,
+                created_by TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            )""")
         conn.execute("UPDATE users SET status = 'approved'"
                      " WHERE status IS NULL OR status = ''")
         conn.execute("UPDATE users SET session_version = 0"
@@ -280,6 +303,8 @@ def init_db():
             " ON warning_events(quiz_id, student COLLATE NOCASE, attempt_id)",
             "CREATE INDEX IF NOT EXISTS idx_password_reset_user"
             " ON password_reset_codes(user_id, used_at, id DESC)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_quiz_student_schedule"
+            " ON quiz_student_schedules(quiz_id, student COLLATE NOCASE)",
         ):
             conn.execute(stmt)
         # Backfill an access code for quizzes published before this feature.
@@ -1060,10 +1085,42 @@ def normalize_cohort(value):
     return ", ".join(values) if values else None
 
 
+PROCTOR_OPTIONS = ("camera", "microphone", "phone_detection",
+                   "second_person", "no_face", "look_away", "low_light",
+                   "loud_audio", "tab_switch", "multiple_tabs",
+                   "fullscreen", "copy_paste", "screenshot", "headphones")
+
+
+def normalize_proctor_options(value):
+    """Clean an Admin proctoring checklist selection.
+
+    None (not sent / legacy quiz) means every check on. Detection
+    checks imply the camera and loud-audio implies the microphone,
+    so those are added automatically. Unknown values are dropped.
+    An explicitly empty list stays empty (caller validates).
+    """
+    if value is None:
+        return list(PROCTOR_OPTIONS)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            value = [v.strip() for v in value.split(",")]
+    selected = [o for o in PROCTOR_OPTIONS if o in (value or [])]
+    if any(o in selected for o in
+           ("phone_detection", "second_person", "no_face",
+            "look_away", "low_light")) \
+            and "camera" not in selected:
+        selected.insert(0, "camera")
+    if "loud_audio" in selected and "microphone" not in selected:
+        selected.insert(1 if "camera" in selected else 0, "microphone")
+    return selected
+
+
 def save_quiz(difficulty, questions, title=None, created_by=None,
               timer_per_question=0, proctored=True, branch=None,
               class_name=None, starts_at=None, ends_at=None,
-              allow_previous=False, per_question_timer=None):
+              allow_previous=False, per_question_timer=None, proctor_options=None):
     quiz_id = uuid.uuid4().hex[:12]
     with _connect() as conn:
         access_code = _new_access_code(conn)
@@ -1071,8 +1128,8 @@ def save_quiz(difficulty, questions, title=None, created_by=None,
             "INSERT INTO quizzes (id, difficulty, questions, created_at, title,"
             " created_by, timer_per_question, proctored, access_code,"
             " branch, class_name, starts_at, ends_at, allow_previous,"
-            " per_question_timer)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " per_question_timer, proctor_options)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (quiz_id, difficulty, json.dumps(questions),
              datetime.now(timezone.utc).isoformat(),
              title or f"Quiz ({difficulty.title()})", created_by,
@@ -1083,7 +1140,8 @@ def save_quiz(difficulty, questions, title=None, created_by=None,
              1 if allow_previous else 0,
              (1 if int(timer_per_question or 0) > 0 else 0)
              if per_question_timer is None
-             else (1 if per_question_timer else 0)),
+             else (1 if per_question_timer else 0),
+             json.dumps(normalize_proctor_options(proctor_options))),
         )
     return quiz_id
 
@@ -1094,7 +1152,7 @@ def save_quiz(difficulty, questions, title=None, created_by=None,
 _QUIZ_META_COLUMNS = (
     "id, title, difficulty, timer_per_question, proctored,"
     " allow_previous, per_question_timer, branch, class_name,"
-    " starts_at, ends_at, created_by, created_at, access_code,"
+    " starts_at, ends_at, created_by, created_at, access_code, proctor_options,"
     " json_array_length(questions) AS question_count")
 
 
@@ -1113,6 +1171,9 @@ def _quiz_summary(row, include_access_code=False):
         "timer_per_question": row["timer_per_question"] or 0,
         "total_time_seconds": (row["timer_per_question"] or 0) * count,
         "proctored": bool(row["proctored"]),
+        "proctor_options": normalize_proctor_options(
+            row["proctor_options"]
+            if "proctor_options" in keys else None),
         "allow_previous": bool(row["allow_previous"]),
         "per_question_timer": bool(row["per_question_timer"])
         if row["per_question_timer"] is not None
@@ -1127,6 +1188,9 @@ def _quiz_summary(row, include_access_code=False):
     }
     summary["schedule_status"] = quiz_schedule_status(summary)
     summary["is_open"] = summary["schedule_status"] in ("open", "live")
+    # Set True when a per-student reschedule overrides this quiz's
+    # global schedule/cohort for the viewing student.
+    summary["rescheduled_for_you"] = False
     # The access code is Admin-only: it is never sent to students, who
     # must receive it from the Admin and type it in to start the quiz.
     if include_access_code:
@@ -1144,6 +1208,177 @@ def quiz_visible_to(quiz, branch, class_name):
     return (_match(quiz.get("branches") or quiz.get("branch"), branch)
             and _match(quiz.get("classes") or quiz.get("class_name"),
                        class_name))
+
+
+class AccessCodeTakenError(Exception):
+    """Edited access code already belongs to another quiz."""
+
+
+def update_quiz(quiz_id, title, difficulty, timer_per_question,
+                per_question_timer, proctored, allow_previous,
+                branch, class_name, starts_at, ends_at,
+                access_code=None, regenerate_access_code=False,
+                proctor_options=None):
+    """Admin edits a published quiz's settings (not its questions).
+
+    Title, difficulty label, timer, proctored/previous options,
+    Branch/Class targeting, schedule window and access code can be
+    changed; already-submitted attempts are untouched. Returns the
+    updated summary (with access code) or None if not found/deleted.
+    Raises AccessCodeTakenError for a code used by another quiz.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            f"SELECT {_QUIZ_META_COLUMNS} FROM quizzes"
+            " WHERE id = ? AND deleted_at IS NULL", (quiz_id,)).fetchone()
+        if not row:
+            return None
+        if regenerate_access_code:
+            code = _new_access_code(conn)
+        elif access_code:
+            code = normalize_access_code(access_code)
+            clash = conn.execute(
+                "SELECT 1 FROM quizzes WHERE access_code = ? AND id != ?",
+                (code, quiz_id)).fetchone()
+            if clash:
+                raise AccessCodeTakenError(code)
+        else:
+            code = row["access_code"]
+        timer = max(0, min(600, int(timer_per_question or 0)))
+        if not per_question_timer:
+            timer = 0
+        conn.execute(
+            "UPDATE quizzes SET title = ?, difficulty = ?,"
+            " timer_per_question = ?, per_question_timer = ?,"
+            " proctored = ?, allow_previous = ?, branch = ?,"
+            " class_name = ?, starts_at = ?, ends_at = ?,"
+            " access_code = ?, proctor_options = ? WHERE id = ?",
+            (title, difficulty, timer,
+             1 if per_question_timer else 0,
+             1 if proctored else 0, 1 if allow_previous else 0,
+             normalize_cohort(branch), normalize_cohort(class_name),
+             normalize_schedule_time(starts_at),
+             normalize_schedule_time(ends_at), code,
+             json.dumps(normalize_proctor_options(proctor_options))
+             if proctor_options is not None
+             else row["proctor_options"], quiz_id))
+        row = conn.execute(
+            f"SELECT {_QUIZ_META_COLUMNS} FROM quizzes WHERE id = ?",
+            (quiz_id,)).fetchone()
+    with _quiz_cache_lock:
+        _quiz_cache.pop(quiz_id, None)
+    return _quiz_summary(row, include_access_code=True)
+
+
+def _schedule_summary(row):
+    if not row:
+        return None
+    return {
+        "quiz_id": row["quiz_id"], "student": row["student"],
+        "starts_at": row["starts_at"], "ends_at": row["ends_at"],
+        "schedule_status": quiz_schedule_status(
+            {"starts_at": row["starts_at"], "ends_at": row["ends_at"]}),
+        "created_by": row["created_by"],
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+    }
+
+
+def get_student_schedule(quiz_id, student):
+    if not student:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM quiz_student_schedules WHERE quiz_id = ?"
+            " AND student = ? COLLATE NOCASE",
+            (quiz_id, student)).fetchone()
+    return _schedule_summary(row)
+
+
+def list_student_schedules(quiz_id):
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT s.*, u.display_name AS student_name"
+            " FROM quiz_student_schedules s"
+            " LEFT JOIN users u ON u.username = s.student COLLATE NOCASE"
+            " WHERE s.quiz_id = ? ORDER BY s.updated_at DESC",
+            (quiz_id,)).fetchall()
+    out = []
+    for row in rows:
+        item = _schedule_summary(row)
+        item["student_name"] = row["student_name"]
+        out.append(item)
+    return out
+
+
+def reschedule_quiz_for_student(quiz_id, student, starts_at, ends_at,
+                                allow_retake=False, created_by=None):
+    """Give one student a personal window for a quiz.
+
+    Overrides the global schedule and Branch/Class targeting for
+    that student only. With allow_retake, their previous attempt(s)
+    are marked reset (kept in Admin history, no longer counting as
+    the one attempt) so they can attempt once again. Returns
+    (schedule, attempts_reset) or None if the quiz is gone.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        quiz = conn.execute(
+            "SELECT id FROM quizzes WHERE id = ? AND deleted_at IS NULL",
+            (quiz_id,)).fetchone()
+        if not quiz:
+            conn.rollback()
+            return None
+        conn.execute(
+            "INSERT INTO quiz_student_schedules"
+            " (quiz_id, student, starts_at, ends_at, created_by,"
+            "  created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(quiz_id, student COLLATE NOCASE) DO UPDATE SET"
+            " starts_at = excluded.starts_at, ends_at = excluded.ends_at,"
+            " created_by = excluded.created_by,"
+            " updated_at = excluded.updated_at",
+            (quiz_id, student, normalize_schedule_time(starts_at),
+             normalize_schedule_time(ends_at), created_by, now, now))
+        attempts_reset = 0
+        if allow_retake:
+            cur = conn.execute(
+                "UPDATE attempts SET reset_at = ? WHERE quiz_id = ?"
+                " AND student = ? COLLATE NOCASE AND reset_at IS NULL",
+                (now, quiz_id, student))
+            attempts_reset = cur.rowcount
+        row = conn.execute(
+            "SELECT * FROM quiz_student_schedules WHERE quiz_id = ?"
+            " AND student = ? COLLATE NOCASE",
+            (quiz_id, student)).fetchone()
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return _schedule_summary(row), attempts_reset
+
+
+def delete_student_schedule(quiz_id, student):
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM quiz_student_schedules WHERE quiz_id = ?"
+            " AND student = ? COLLATE NOCASE", (quiz_id, student))
+    return cur.rowcount > 0
+
+
+def apply_student_schedule(quiz, schedule):
+    """Override a quiz summary with a student's personal window."""
+    if not schedule:
+        return quiz
+    quiz = dict(quiz)
+    quiz["starts_at"] = schedule["starts_at"]
+    quiz["ends_at"] = schedule["ends_at"]
+    quiz["schedule_status"] = quiz_schedule_status(quiz)
+    quiz["is_open"] = quiz["schedule_status"] in ("open", "live")
+    quiz["rescheduled_for_you"] = True
+    return quiz
 
 
 def _attempt_summary(row):
@@ -1173,7 +1408,8 @@ def get_student_attempt(quiz_id, student):
         row = conn.execute(
             "SELECT id, quiz_id, score, correct, total, created_at"
             " FROM attempts WHERE quiz_id = ?"
-            " AND student = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1",
+            " AND student = ? COLLATE NOCASE AND reset_at IS NULL"
+            " ORDER BY id ASC LIMIT 1",
             (quiz_id, student)).fetchone()
     return _attempt_summary(row)
 
@@ -1194,12 +1430,25 @@ def list_quizzes(limit=50, include_access_code=False, branch=None,
             for row in conn.execute(
                     "SELECT id, quiz_id, score, correct, total, created_at"
                     " FROM attempts WHERE student = ? COLLATE NOCASE"
+                    " AND reset_at IS NULL"
                     f" AND quiz_id IN ({marks}) ORDER BY id ASC",
                     (student, *[r["id"] for r in rows])):
                 submitted.setdefault(row["quiz_id"],
                                      _attempt_summary(row))
+        # Per-student reschedules override schedule + cohort below.
+        schedules = {}
+        if student and rows:
+            marks = ",".join("?" for _ in rows)
+            for row in conn.execute(
+                    "SELECT * FROM quiz_student_schedules"
+                    " WHERE student = ? COLLATE NOCASE"
+                    f" AND quiz_id IN ({marks})",
+                    (student, *[r["id"] for r in rows])):
+                schedules[row["quiz_id"]] = _schedule_summary(row)
     quizzes = [_quiz_summary(r, include_access_code) for r in rows]
     if student:
+        quizzes = [apply_student_schedule(q, schedules.get(q["quiz_id"]))
+                   for q in quizzes]
         for quiz in quizzes:
             attempt = submitted.get(quiz["quiz_id"])
             quiz["submitted"] = attempt is not None
@@ -1207,15 +1456,18 @@ def list_quizzes(limit=50, include_access_code=False, branch=None,
             quiz["attempt_id"] = attempt["attempt_id"] if attempt else None
     if filter_for_student:
         quizzes = [q for q in quizzes
-                   if quiz_visible_to(q, branch, class_name)]
+                   if q.get("rescheduled_for_you")
+                   or quiz_visible_to(q, branch, class_name)]
     return quizzes
 
 
-def get_quiz(quiz_id):
+def get_quiz(quiz_id, student=None):
     with _quiz_cache_lock:
         cached = _quiz_cache.get(quiz_id)
     if cached is not None:
-        return dict(cached)
+        quiz = dict(cached)
+        return apply_student_schedule(
+            quiz, get_student_schedule(quiz_id, student))
     with _connect() as conn:
         row = conn.execute(
             f"SELECT {_QUIZ_META_COLUMNS}, questions FROM quizzes"
@@ -1230,10 +1482,11 @@ def get_quiz(quiz_id):
         if len(_quiz_cache) >= _QUIZ_CACHE_MAX:
             _quiz_cache.clear()
         _quiz_cache[quiz_id] = quiz
-    return dict(quiz)
+    return apply_student_schedule(
+        dict(quiz), get_student_schedule(quiz_id, student))
 
 
-def get_quiz_meta(quiz_id):
+def get_quiz_meta(quiz_id, student=None):
     """Quiz summary + access code, WITHOUT loading the questions.
 
     For verify-code / warning reports, which run for every student
@@ -1248,7 +1501,8 @@ def get_quiz_meta(quiz_id):
         return None
     quiz = _quiz_summary(row, include_access_code=True)
     quiz["id"] = row["id"]
-    return quiz
+    return apply_student_schedule(
+        quiz, get_student_schedule(quiz_id, student))
 
 
 def delete_quiz(quiz_id):
@@ -1296,7 +1550,8 @@ def save_attempt(quiz_id, result, time_taken_seconds, student=None,
             existing = conn.execute(
                 "SELECT id, quiz_id, score, correct, total, created_at"
                 " FROM attempts WHERE quiz_id = ?"
-                " AND student = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1",
+                " AND student = ? COLLATE NOCASE AND reset_at IS NULL"
+                " ORDER BY id ASC LIMIT 1",
                 (quiz_id, student)).fetchone()
             if existing:
                 raise DuplicateAttemptError(_attempt_summary(existing))
@@ -1440,7 +1695,8 @@ def recent_attempts(limit=10, student=None):
              " attempts.correct,"
              " attempts.total, attempts.time_taken_seconds,"
              " attempts.created_at, attempts.student, attempts.warnings,"
-             " attempts.auto_submitted, quizzes.title AS quiz_title,"
+             " attempts.auto_submitted, attempts.reset_at," 
+             " quizzes.title AS quiz_title,"
              " users.display_name AS student_name"
              " FROM attempts"
              " LEFT JOIN quizzes ON quizzes.id = attempts.quiz_id"
