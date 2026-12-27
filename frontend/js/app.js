@@ -586,6 +586,48 @@ $("signupForm").onsubmit = async (e) => {
     $("signupError").classList.remove("hidden");
   }
 };
+// ---- Admin Settings: change own username/email/password ----------------
+// Current password is always required (checked on the server); the new
+// password is optional - blank keeps the current one.
+function loadAdminSettings() {
+  if (!currentUser || currentUser.role !== "admin") return;
+  $("adminSettingsCurrent").textContent = currentUser.username;
+  $("adminSettingsUsername").value = currentUser.username;
+  $("adminSettingsEmail").value = currentUser.email ||
+    (currentUser.username.includes("@") ? currentUser.username : "");
+  ["adminSettingsCurrentPassword", "adminSettingsNewPassword",
+   "adminSettingsConfirmPassword"].forEach((id) => { $(id).value = ""; });
+  $("adminSettingsError").classList.add("hidden");
+  $("adminSettingsMsg").classList.add("hidden");
+}
+$("adminSettingsForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const err = $("adminSettingsError"), msg = $("adminSettingsMsg");
+  err.classList.add("hidden"); msg.classList.add("hidden");
+  const newPassword = $("adminSettingsNewPassword").value;
+  if (newPassword !== $("adminSettingsConfirmPassword").value) {
+    err.textContent = "New password and confirm password do not match.";
+    err.classList.remove("hidden");
+    return;
+  }
+  try {
+    const res = await api("/api/admin/settings", { method: "PUT",
+      body: JSON.stringify({
+        username: $("adminSettingsUsername").value.trim(),
+        email: $("adminSettingsEmail").value.trim(),
+        current_password: $("adminSettingsCurrentPassword").value,
+        new_password: newPassword,
+      })});
+    currentUser = res.user;
+    renderUserBadge();
+    loadAdminSettings();
+    msg.textContent = res.message;
+    msg.classList.remove("hidden");
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.remove("hidden");
+  }
+};
 $("logoutBtn").onclick = async () => {
   clearInterval(timerId); clearAutoSubmitTimers(); stopProctor();
   try { await api("/api/logout", { method: "POST", body: "{}" }); } catch { /* still log out locally */ }
@@ -721,12 +763,14 @@ document.addEventListener("visibilitychange", () => {
 const PANEL_IDS = ["loginSection", "inputSection", "studentSection",
   "codeSection", "instructionsSection", "adminQuizzesSection",
   "adminStudentsSection", "adminWarningsSection", "studentDetailSection",
+  "adminSettingsSection",
   "quizSection", "resultSection", "historySection"];
 const DASHBOARD_PANELS = {
   admin: [["inputSection", "Add Notes"], ["adminQuizzesSection", "Published Quizzes"],
           ["adminStudentsSection", "Student Accounts"],
           ["historySection", "Student Attempts"],
-          ["adminWarningsSection", "Warning Proof"]],
+          ["adminWarningsSection", "Warning Proof"],
+          ["adminSettingsSection", "Admin Settings"]],
   student: [["studentSection", "Available Quizzes"],
             ["historySection", "My Previous Quizzes"]],
 };
@@ -747,6 +791,7 @@ function showPanel(panelId) {
         if (b.dataset.panel === "historySection") loadHistory();
         if (b.dataset.panel === "adminWarningsSection") loadWarningProof();
         if (b.dataset.panel === "adminStudentsSection") loadAdminStudents();
+        if (b.dataset.panel === "adminSettingsSection") loadAdminSettings();
         window.scrollTo({ top: 0, behavior: "smooth" });
       };
     });
@@ -762,14 +807,18 @@ function showLogin() {
   $("logoutBtn").classList.add("hidden");
   setStep(0);
 }
-function showDashboard() {
-  pendingQuiz = null;
-  const isAdmin = currentUser.role === "admin";
-  showPanel(isAdmin ? "inputSection" : "studentSection");
+function renderUserBadge() {
+  if (!currentUser) return;
   $("userBadge").innerHTML =
     `${esc(currentUser.display_name || currentUser.username)} <span class="role-pill">${esc(currentUser.role)}</span>` +
     (currentUser.role === "student" && currentUser.branch
       ? ` <span class="role-pill">${esc(currentUser.branch)} / ${esc(currentUser.class_name || "-")}</span>` : "");
+}
+function showDashboard() {
+  pendingQuiz = null;
+  const isAdmin = currentUser.role === "admin";
+  showPanel(isAdmin ? "inputSection" : "studentSection");
+  renderUserBadge();
   $("userBadge").classList.remove("hidden");
   $("logoutBtn").classList.remove("hidden");
   // Notification bell is Admin-only; polling starts on login and
@@ -1188,15 +1237,47 @@ $("notes").oninput = () => {
   const n = $("notes").value.trim().split(/\s+/).filter(Boolean).length;
   $("wordCount").textContent = `${$("notes").value.trim() ? n : 0} words`;
 };
-$("fileInput").onchange = async (e) => {
-  const file = e.target.files[0]; if (!file) return;
-  $("notes").value = await file.text(); $("notes").oninput();
+// Upload any document as notes: the server extracts the text
+// (PDF/DOCX/PPTX/XLSX/ODT/TXT/MD/CSV/HTML/RTF) and it lands in the
+// notes box for the Admin to check/edit before generating.
+async function uploadNotesDocument(file) {
+  if (!file) return;
+  const status = $("uploadStatus");
+  const show = (msg) => { status.textContent = msg; status.classList.toggle("hidden", !msg); };
+  if (file.size > 10 * 1024 * 1024) { showError("File is too large (max 10 MB)."); return; }
+  show(`Reading ${file.name}...`);
+  showError("");
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(API + "/api/extract-notes", {
+      method: "POST", credentials: "include", body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Could not read this file.");
+    $("notes").value = data.notes;
+    $("notes").oninput();
+    if (!$("quizTitleInput").value.trim()) {
+      $("quizTitleInput").value = file.name.replace(/\.[^.]+$/, "")
+        .replace(/[_-]+/g, " ").trim().slice(0, 120);
+    }
+    show(`Loaded ${data.filename} (${data.format}): ${data.words} words extracted. Check the notes above, then publish.` +
+      (data.truncated ? " The document was very long, so only the first part was taken." : ""));
+  } catch (e) {
+    show("");
+    showError(e.message);
+  }
+}
+$("fileInput").onchange = (e) => {
+  uploadNotesDocument(e.target.files[0]);
+  e.target.value = "";  // allow re-selecting the same file
 };
 document.addEventListener("dragover", (e) => e.preventDefault());
-document.addEventListener("drop", async (e) => {
+document.addEventListener("drop", (e) => {
   e.preventDefault();
-  const file = e.dataTransfer.files[0];
-  if (file && file.name.endsWith(".txt")) { $("notes").value = await file.text(); $("notes").oninput(); }
+  if (currentUser && currentUser.role === "admin") {
+    uploadNotesDocument(e.dataTransfer.files[0]);
+  }
 });
 $("sampleBtn").onclick = async () => {
   try { $("notes").value = (await api("/api/sample")).notes; $("notes").oninput(); showError(""); }
