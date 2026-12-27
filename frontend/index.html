@@ -182,6 +182,12 @@
       <div><label for="quizEndAt">Quiz End Date &amp; Time</label>
         <input id="quizEndAt" class="text-input" type="datetime-local">
         <small class="muted">Optional. Students cannot start after this date/time. Leave blank for no closing time.</small></div>
+      <div><label>Per-Question Timer</label>
+        <select id="perQuestionTimer"><option value="1" selected>On</option><option value="0">Off (no timer)</option></select>
+        <small class="muted">On: each question gets the seconds set above. Off: unlimited time.</small></div>
+      <div><label>Allow Previous Question</label>
+        <select id="allowPrevious"><option value="0" selected>No (Next only)</option><option value="1">Yes (can go back)</option></select>
+        <small class="muted">Yes: students can go back to previous questions during the quiz.</small></div>
       <div><label>Proctored Mode</label>
         <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
     </div>
@@ -256,6 +262,7 @@
     <div id="options"></div>
     <div id="palette" class="palette"></div>
     <div class="row space">
+      <button id="prevBtn" class="btn secondary hidden" type="button">&#8592; Previous Question</button>
       <button id="nextBtn" class="btn primary" type="button">Next Question &#8594;</button>
       <button id="submitBtn" class="btn primary" type="button">Submit Quiz</button>
     </div>
@@ -303,6 +310,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=15"></script>
+<script src="/js/app.js?v=16"></script>
 </body>
 </html>
