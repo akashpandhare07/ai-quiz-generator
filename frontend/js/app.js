@@ -417,14 +417,19 @@ function showDashboard() {
   loadHistory();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
+function formatDuration(totalSeconds) {
+  const total = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  if (!total) return "0 sec";
+  return total >= 60
+    ? `${Math.floor(total / 60)} min${total % 60 ? " " + (total % 60) + " sec" : ""}`
+    : `${total} sec`;
+}
 function timerText(q) {
   const per = Number(q.timer_per_question || 0);
   if (!per) return "No timer";
-  const total = per * Number(q.question_count || 0);
-  const totalText = total >= 60
-    ? `${Math.floor(total / 60)} min${total % 60 ? " " + (total % 60) + " sec" : ""}`
-    : `${total} sec`;
-  return `${per} sec/question (total ${totalText})`;
+  const total = Number(q.total_time_seconds) ||
+    per * Number(q.question_count || 0);
+  return `${per} sec/question, Total time: ${formatDuration(total)}`;
 }
 async function loadQuizLists() {
   if (!currentUser) return;
@@ -441,9 +446,11 @@ async function loadQuizLists() {
          <div class="quiz-meta">${meta(q)}<br>Quiz Access Code:
          <span class="access-code">${esc(q.access_code || "-")}</span></div></div>
          <div class="quiz-actions"><span class="role-pill">Live for students</span>
-         <button class="btn secondary" type="button" data-copy-code="${esc(q.access_code || "")}">Copy Code</button></div></div>`).join("")
+         <button class="btn secondary" type="button" data-copy-code="${esc(q.access_code || "")}">Copy Code</button>
+         <button class="btn danger" type="button" data-delete-quiz="${esc(q.quiz_id)}" data-quiz-title="${esc(q.title)}">Delete Quiz</button></div></div>`).join("")
         : `<p class="muted">No quizzes published yet. Add notes above and generate your first quiz.</p>`;
       bindCopyButtons();
+      bindDeleteButtons();
     } else {
       $("quizList").innerHTML = quizzes.length ? quizzes.map((q) =>
         `<div class="quiz-item"><div><h3>${esc(q.title)}</h3>
@@ -524,6 +531,27 @@ async function copyText(text, btn) {
 function bindCopyButtons() {
   document.querySelectorAll("[data-copy-code]").forEach((btn) => {
     btn.onclick = () => copyText(btn.dataset.copyCode, btn);
+  });
+}
+function bindDeleteButtons() {
+  document.querySelectorAll("[data-delete-quiz]").forEach((btn) => {
+    btn.onclick = async () => {
+      const title = btn.dataset.quizTitle || "this quiz";
+      if (!confirm(`Delete quiz "${title}"?\n\nStudents will no longer ` +
+          `see or attempt this quiz. Past attempts will stay in history.`)) return;
+      btn.disabled = true; btn.textContent = "Deleting...";
+      try {
+        const res = await api(
+          `/api/quizzes/${encodeURIComponent(btn.dataset.deleteQuiz)}`,
+          { method: "DELETE" });
+        $("adminQuizMsg").textContent = res.message;
+        $("adminQuizMsg").classList.remove("hidden");
+        loadQuizLists(); loadHistory();
+      } catch (e) {
+        alert(e.message);
+        btn.disabled = false; btn.textContent = "Delete Quiz";
+      }
+    };
   });
 }
 // Student must enter the Admin's access code before the quiz can start.
@@ -664,18 +692,54 @@ $("analyzeBtn").onclick = async () => {
   } catch (e) { showError(e.message); }
 };
 
+// Admin sets quiz time two ways, kept in sync: seconds per question
+// and total quiz time (minutes). Total = questions x per-question.
+function updateTotalTimeSummary() {
+  const count = Number($("count").value) || 0;
+  const per = Math.max(0, Math.min(600, Number($("timer").value) || 0));
+  const total = per * count;
+  $("totalTimeSummary").innerHTML = per
+    ? `<b>Total quiz time: ${formatDuration(total)}</b> ` +
+      `(${count} questions &times; ${per} sec per question)`
+    : `<b>Total quiz time: No timer</b> (students get unlimited time)`;
+  return total;
+}
+function syncTotalFromPerQuestion() {
+  const total = updateTotalTimeSummary();
+  $("totalTime").value = total ? String(Math.round((total / 60) * 100) / 100) : "0";
+}
+function syncPerQuestionFromTotal() {
+  const count = Math.max(1, Number($("count").value) || 1);
+  const totalMinutes = Math.max(0, Number($("totalTime").value) || 0);
+  const per = Math.max(0, Math.min(600, Math.round((totalMinutes * 60) / count)));
+  $("timer").value = String(per);
+  // Show the actual total after rounding to whole seconds per question.
+  const total = updateTotalTimeSummary();
+  $("totalTime").value = total ? String(Math.round((total / 60) * 100) / 100) : "0";
+}
+let lastTimeField = "timer";
+$("timer").addEventListener("input", () => { lastTimeField = "timer"; syncTotalFromPerQuestion(); });
+$("count").addEventListener("change", syncTotalFromPerQuestion);
+$("totalTime").addEventListener("input", () => { lastTimeField = "totalTime"; });
+$("totalTime").addEventListener("change", syncPerQuestionFromTotal);
+syncTotalFromPerQuestion();
+
 $("generateBtn").onclick = async () => {
+  // If the Admin last typed the total time, apply it before publishing.
+  if (lastTimeField === "totalTime") syncPerQuestionFromTotal();
   try {
     const published = await api("/api/generate", { method: "POST", body: JSON.stringify({
       notes: $("notes").value, title: $("quizTitleInput").value.trim(), difficulty,
       count: Number($("count").value), shuffle: $("shuffle").value === "1",
       timer_per_question: Math.max(0, Math.min(600, Number($("timer").value) || 0)),
+      total_time_seconds: Math.round((Number($("totalTime").value) || 0) * 60),
       proctored: $("proctored").value === "1",
     })});
     showError("");
     $("publishedMsg").innerHTML =
       `Quiz published successfully: <b>${esc(published.title)}</b> ` +
-      `(${published.question_count} questions, ${esc(published.difficulty)}).<br>` +
+      `(${published.question_count} questions, ${esc(published.difficulty)}, ` +
+      `${timerText(published)}).<br>` +
       `Quiz Access Code (only you can see this):<br>` +
       `<span class="access-code">${esc(published.access_code)}</span> ` +
       `<button class="btn secondary" type="button" data-copy-code="${esc(published.access_code)}">Copy Code</button><br>` +
