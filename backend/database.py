@@ -5,7 +5,9 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "quiz.db")
+DB_PATH = os.environ.get(
+    "DATABASE_PATH", os.path.join(os.path.dirname(__file__), "quiz.db")
+)
 
 
 def _connect():
