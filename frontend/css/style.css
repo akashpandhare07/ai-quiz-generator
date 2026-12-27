@@ -41,8 +41,6 @@ table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px s
 .field-label{display:block;font-weight:600;margin:14px 0 8px}
 .text-input{width:100%;padding:13px 14px;border:1px solid var(--border);border-radius:12px;background:var(--bg);color:var(--text);font:inherit}
 .text-input:focus{outline:2px solid var(--accent);border-color:var(--accent)}
-.demo-box{margin-top:22px;background:var(--bg);border:1px dashed var(--border);border-radius:14px;padding:16px;line-height:1.5}
-.demo-box p{margin:6px 0}
 .user-badge{font-weight:700;color:var(--accent);border:1px solid var(--border);border-radius:999px;padding:6px 12px;background:var(--bg)}
 .success{color:var(--ok);font-weight:700;line-height:1.6}
 .quiz-item{display:flex;justify-content:space-between;align-items:center;gap:16px;border:1px solid var(--border);border-radius:14px;padding:16px;margin:12px 0;background:var(--bg);flex-wrap:wrap}
@@ -54,3 +52,20 @@ table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px s
 .success-box{background:rgba(21,128,61,.1);border:1.5px solid var(--ok);border-radius:14px;padding:18px;margin:16px 0;line-height:1.7}
 .success-box .access-code{font-size:26px;margin:6px 0}
 .quiz-actions{display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.center{text-align:center}
+.link-btn{border:0;background:none;color:var(--accent);font-weight:700;cursor:pointer;font:inherit;padding:0}
+.link-btn:hover{text-decoration:underline}
+.warning-box{background:rgba(245,158,11,.12);border:1.5px solid #f59e0b;border-radius:14px;padding:16px 20px;line-height:1.65;margin:16px 0}
+.warning-box ul{margin:8px 0;padding-left:20px}
+.agree-row{display:flex;gap:12px;align-items:flex-start;font-weight:600;line-height:1.55;margin:18px 0;cursor:pointer}
+.agree-row input{width:20px;height:20px;margin-top:2px;accent-color:var(--accent);flex:none}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.table-wrap{overflow-x:auto}
+
+.timer-box{display:flex;flex-direction:column;align-items:flex-end;gap:2px;text-align:right}
+.question-timer{font-size:19px}
+.timer-low{color:var(--bad)}
+.palette-dot{display:inline-grid;place-items:center;width:38px;height:38px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--muted)}
+.palette-dot.answered{background:var(--accent);color:#fff}
+.palette-dot.current{outline:2px solid var(--accent2);font-weight:800;color:var(--text)}
+.palette-dot.answered.current{color:#fff}
