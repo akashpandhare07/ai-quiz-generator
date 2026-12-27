@@ -17,6 +17,45 @@ const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 
+// ---- Branch / Class dropdowns (changeable + Other manual entry) --------
+// Real <select> dropdowns, so a wrong pick (e.g. CSE instead of IT) can
+// always be changed. Choosing "Other" shows a text box to type the
+// branch/class manually; that typed value is what gets saved.
+const BRANCH_OPTIONS = ["CSE", "IT", "AI & DS", "ENTC", "Electrical",
+  "Mechanical", "Civil"];
+const CLASS_OPTIONS = ["FE", "SE", "TE", "BE"];
+function syncOtherInput(selectId, otherId) {
+  const isOther = $(selectId).value === "Other";
+  $(otherId).classList.toggle("hidden", !isOther);
+  $(otherId).required = isOther;
+  if (!isOther) $(otherId).value = "";
+  return isOther;
+}
+function bindOtherInput(selectId, otherId) {
+  $(selectId).addEventListener("change", () => {
+    if (syncOtherInput(selectId, otherId)) $(otherId).focus();
+  });
+  syncOtherInput(selectId, otherId);
+}
+function cohortValue(selectId, otherId) {
+  return $(selectId).value === "Other"
+    ? $(otherId).value.trim() : $(selectId).value;
+}
+function setCohortValue(selectId, otherId, value, options) {
+  const v = (value || "").trim();
+  if (!v) { $(selectId).value = ""; }
+  else if (options.includes(v)) { $(selectId).value = v; }
+  else { $(selectId).value = "Other"; }
+  syncOtherInput(selectId, otherId);
+  if ($(selectId).value === "Other") $(otherId).value = v;
+}
+[["signupBranch", "signupBranchOther"], ["signupClass", "signupClassOther"],
+ ["newStudentBranch", "newStudentBranchOther"],
+ ["newStudentClass", "newStudentClassOther"],
+ ["editStudentBranch", "editStudentBranchOther"],
+ ["editStudentClass", "editStudentClassOther"],
+].forEach(([s, o]) => bindOtherInput(s, o));
+
 // ---- Show/hide password eye toggle (all password fields) ----------------
 const EYE_OPEN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_CLOSED = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 5.1A9.8 9.8 0 0 1 12 5c6.5 0 10 7 10 7a17.6 17.6 0 0 1-2.9 3.7M6.6 6.9C3.8 8.8 2 12 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.1-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
@@ -435,8 +474,8 @@ $("signupForm").onsubmit = async (e) => {
       username: $("signupUsername").value.trim(),
       email: $("signupEmail").value.trim(),
       contact_number: $("signupContact").value.trim(),
-      branch: $("signupBranch").value.trim(),
-      class_name: $("signupClass").value.trim(),
+      branch: cohortValue("signupBranch", "signupBranchOther"),
+      class_name: cohortValue("signupClass", "signupClassOther"),
       password: $("signupPassword").value,
     })});
     $("signupPassword").value = "";
@@ -711,8 +750,10 @@ function showEditStudent(username) {
   $("editStudentName").value = st.display_name || "";
   $("editStudentEmail").value = st.email || "";
   $("editStudentContact").value = st.contact_number || "";
-  $("editStudentBranch").value = st.branch || "";
-  $("editStudentClass").value = st.class_name || "";
+  setCohortValue("editStudentBranch", "editStudentBranchOther",
+    st.branch, BRANCH_OPTIONS);
+  setCohortValue("editStudentClass", "editStudentClassOther",
+    st.class_name, CLASS_OPTIONS);
   $("editStudentError").classList.add("hidden");
   $("editStudentForm").classList.remove("hidden");
   $("editStudentForm").scrollIntoView({ behavior: "smooth" });
@@ -732,8 +773,8 @@ $("editStudentForm").onsubmit = async (e) => {
         name: $("editStudentName").value.trim(),
         email: $("editStudentEmail").value.trim(),
         contact_number: $("editStudentContact").value.trim(),
-        branch: $("editStudentBranch").value.trim(),
-        class_name: $("editStudentClass").value.trim(),
+        branch: cohortValue("editStudentBranch", "editStudentBranchOther"),
+        class_name: cohortValue("editStudentClass", "editStudentClassOther"),
       })});
     editingStudentUsername = null;
     $("editStudentForm").classList.add("hidden");
@@ -753,13 +794,15 @@ $("createStudentForm").onsubmit = async (e) => {
       username: $("newStudentUsername").value.trim(),
       email: $("newStudentEmail").value.trim(),
       contact_number: $("newStudentContact").value.trim(),
-      branch: $("newStudentBranch").value.trim(),
-      class_name: $("newStudentClass").value.trim(),
+      branch: cohortValue("newStudentBranch", "newStudentBranchOther"),
+      class_name: cohortValue("newStudentClass", "newStudentClassOther"),
       password: $("newStudentPassword").value,
     })});
     $("adminStudentsMsg").textContent = res.message;
     $("adminStudentsMsg").classList.remove("hidden");
     e.target.reset();
+    syncOtherInput("newStudentBranch", "newStudentBranchOther");
+    syncOtherInput("newStudentClass", "newStudentClassOther");
     await loadAdminStudents();
   } catch (err) {
     $("createStudentError").textContent = err.message;
