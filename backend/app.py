@@ -13,7 +13,9 @@ Roles:
            Each published quiz gets a unique access code (e.g. AB3D-EF7H)
            that only the Admin can see; the Admin shares it with students.
   Student  sees published quizzes, but must enter that quiz's access code
-           before starting. A wrong code blocks the attempt.
+           before starting. A wrong code blocks the attempt. Each student
+           gets ONE attempt per quiz: after submitting, the quiz shows
+           "Quiz Submitted" and verify/start/submit are blocked (409).
 
 API:
   GET  /api/health          service status (public)
@@ -545,7 +547,8 @@ def quizzes():
     return jsonify({"quizzes": database.list_quizzes(
         include_access_code=is_admin,
         branch=user.get("branch"), class_name=user.get("class_name"),
-        filter_for_student=not is_admin)})
+        filter_for_student=not is_admin,
+        student=None if is_admin else user["username"])})
 
 
 @app.delete("/api/quizzes/<quiz_id>")
@@ -568,6 +571,21 @@ def delete_quiz(quiz_id):
                    f"longer see or attempt it. Past attempts "
                    f"({deleted['attempts_kept']}) are kept in history.",
     })
+
+
+def _submitted_error(quiz):
+    """409 if this student already submitted this quiz (one attempt)."""
+    attempt = database.get_student_attempt(
+        quiz["id"], current_user()["username"])
+    if not attempt:
+        return None
+    return jsonify({
+        "error": "Quiz Submitted. You have already submitted this quiz; "
+                 "each student can attempt a quiz only once.",
+        "submitted": True,
+        "submitted_at": attempt["submitted_at"],
+        "attempt_id": attempt["attempt_id"],
+    }), 409
 
 
 def _cohort_error(quiz):
@@ -634,6 +652,9 @@ def verify_quiz_code(quiz_id):
     cohort = _cohort_error(quiz)
     if cohort:
         return cohort
+    submitted = _submitted_error(quiz)
+    if submitted:
+        return submitted
     schedule = _schedule_error(quiz)
     if schedule:
         return schedule
@@ -661,6 +682,9 @@ def start_quiz(quiz_id):
     cohort = _cohort_error(quiz)
     if cohort:
         return cohort
+    submitted = _submitted_error(quiz)
+    if submitted:
+        return submitted
     schedule = _schedule_error(quiz)
     if schedule:
         return schedule
@@ -704,6 +728,9 @@ def submit():
     cohort = _cohort_error(quiz)
     if cohort:
         return cohort
+    submitted = _submitted_error(quiz)
+    if submitted:
+        return submitted
     if quiz["id"] not in (session.get("unlocked_quizzes") or []):
         return jsonify(
             {"error": "Please enter the quiz access code before starting this quiz."}), 403
@@ -712,11 +739,21 @@ def submit():
         warnings = int(data.get("warnings") or 0)
     except (TypeError, ValueError):
         warnings = 0
-    result["attempt_id"] = database.save_attempt(
-        quiz["id"], result, data.get("time_taken_seconds"),
-                          student=current_user()["username"],
-                          warnings=warnings,
-                          auto_submitted=bool(data.get("auto_submitted")))
+    try:
+        result["attempt_id"] = database.save_attempt(
+            quiz["id"], result, data.get("time_taken_seconds"),
+                              student=current_user()["username"],
+                              warnings=warnings,
+                              auto_submitted=bool(data.get("auto_submitted")))
+    except database.DuplicateAttemptError:
+        # A simultaneous second submit lost the race in save_attempt.
+        return _submitted_error(quiz)
+    result["submitted"] = True
+    # The attempt is over: this quiz can no longer be submitted or
+    # send warnings from this session.
+    session["unlocked_quizzes"] = [
+        q for q in (session.get("unlocked_quizzes") or [])
+        if q != quiz["id"]]
     return jsonify(result)
 
 
@@ -737,6 +774,9 @@ def report_warning():
     cohort = _cohort_error(quiz)
     if cohort:
         return cohort
+    submitted = _submitted_error(quiz)
+    if submitted:
+        return submitted
     if quiz["id"] not in (session.get("unlocked_quizzes") or []):
         return jsonify({"error": "Please enter the quiz access code "
                         "before starting this quiz."}), 403

@@ -39,6 +39,14 @@ GROUP_MEMBER_USERS = (
 )
 
 
+class DuplicateAttemptError(Exception):
+    """Raised when a student tries to submit a quiz a second time."""
+
+    def __init__(self, attempt):
+        super().__init__("Quiz already submitted by this student.")
+        self.attempt = attempt
+
+
 def _connect():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -570,14 +578,62 @@ def quiz_visible_to(quiz, branch, class_name):
                        class_name))
 
 
+def _attempt_summary(row):
+    if not row:
+        return None
+    return {
+        "attempt_id": row["id"],
+        "quiz_id": row["quiz_id"],
+        "submitted": True,
+        "submitted_at": row["created_at"],
+        "score": row["score"],
+        "correct": row["correct"],
+        "total": row["total"],
+    }
+
+
+def get_student_attempt(quiz_id, student):
+    """This student's submitted attempt for a quiz, or None.
+
+    One attempt only: the earliest attempt counts, so a student who
+    submitted before this rule existed is still shown as submitted.
+    The student match is case-insensitive (PRN case may differ).
+    """
+    if not student:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM attempts WHERE quiz_id = ?"
+            " AND student = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1",
+            (quiz_id, student)).fetchone()
+    return _attempt_summary(row)
+
+
 def list_quizzes(limit=50, include_access_code=False, branch=None,
-                 class_name=None, filter_for_student=False):
+                 class_name=None, filter_for_student=False, student=None):
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM quizzes WHERE deleted_at IS NULL"
             " ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
+        # For a student, mark quizzes they have already submitted so
+        # the list can show "Quiz Submitted" instead of Start Quiz.
+        submitted = {}
+        if student and rows:
+            marks = ",".join("?" for _ in rows)
+            for row in conn.execute(
+                    "SELECT * FROM attempts WHERE student = ? COLLATE NOCASE"
+                    f" AND quiz_id IN ({marks}) ORDER BY id ASC",
+                    (student, *[r["id"] for r in rows])):
+                submitted.setdefault(row["quiz_id"],
+                                     _attempt_summary(row))
     quizzes = [_quiz_summary(r, include_access_code) for r in rows]
+    if student:
+        for quiz in quizzes:
+            attempt = submitted.get(quiz["quiz_id"])
+            quiz["submitted"] = attempt is not None
+            quiz["submitted_at"] = attempt["submitted_at"] if attempt else None
+            quiz["attempt_id"] = attempt["attempt_id"] if attempt else None
     if filter_for_student:
         quizzes = [q for q in quizzes
                    if quiz_visible_to(q, branch, class_name)]
@@ -624,7 +680,24 @@ def delete_quiz(quiz_id):
 
 def save_attempt(quiz_id, result, time_taken_seconds, student=None,
                  warnings=0, auto_submitted=False):
-    with _connect() as conn:
+    """Save a submission, enforcing one attempt per student per quiz.
+
+    The check and insert run in one immediate transaction, so two
+    simultaneous submits cannot both create an attempt. A second
+    submit raises DuplicateAttemptError and saves nothing. (No unique
+    index: databases from before this rule may already hold duplicate
+    attempts, and creating the index would fail on them.)
+    """
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if student:
+            existing = conn.execute(
+                "SELECT * FROM attempts WHERE quiz_id = ?"
+                " AND student = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1",
+                (quiz_id, student)).fetchone()
+            if existing:
+                raise DuplicateAttemptError(_attempt_summary(existing))
         cur = conn.execute(
             "INSERT INTO attempts (quiz_id, score, correct, total,"
             " time_taken_seconds, created_at, student, warnings, auto_submitted)"
@@ -640,6 +713,12 @@ def save_attempt(quiz_id, result, time_taken_seconds, student=None,
             "UPDATE warning_events SET attempt_id = ?"
             " WHERE quiz_id = ? AND student = ? AND attempt_id IS NULL",
             (attempt_id, quiz_id, student))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return attempt_id
 
 
