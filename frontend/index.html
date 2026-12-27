@@ -149,12 +149,33 @@
         <small class="muted">Set the total time for the whole quiz, or set seconds per question above &mdash; both stay in sync.</small></div>
       <div><label>Shuffle Questions</label>
         <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
-      <div><label for="quizBranch">Schedule for Branch</label>
-        <input id="quizBranch" class="text-input" type="text" list="branchOptions" value="All Branches">
-        <small class="muted">Only students of this branch will see the quiz. Use All Branches for everyone.</small></div>
-      <div><label for="quizClass">Schedule for Class</label>
-        <input id="quizClass" class="text-input" type="text" list="classOptions" value="All Classes">
-        <small class="muted">Only students of this class will see the quiz. Use All Classes for everyone.</small></div>
+      <div><label>Schedule for Branch</label>
+        <details class="checklist-dropdown" id="quizBranchDropdown">
+          <summary id="quizBranchSummary">All Branches</summary>
+          <div class="checklist-menu" id="quizBranch">
+            <label><input type="checkbox" value="All Branches" checked> All Branches</label>
+            <label><input type="checkbox" value="CSE"> CSE</label>
+            <label><input type="checkbox" value="IT"> IT</label>
+            <label><input type="checkbox" value="AI &amp; DS"> AI &amp; DS</label>
+            <label><input type="checkbox" value="ENTC"> ENTC</label>
+            <label><input type="checkbox" value="Electrical"> Electrical</label>
+            <label><input type="checkbox" value="Mechanical"> Mechanical</label>
+            <label><input type="checkbox" value="Civil"> Civil</label>
+          </div>
+        </details>
+        <small class="muted">Select one or more branches. Students of any selected branch will see the quiz.</small></div>
+      <div><label>Schedule for Class</label>
+        <details class="checklist-dropdown" id="quizClassDropdown">
+          <summary id="quizClassSummary">All Classes</summary>
+          <div class="checklist-menu" id="quizClass">
+            <label><input type="checkbox" value="All Classes" checked> All Classes</label>
+            <label><input type="checkbox" value="FE"> FE</label>
+            <label><input type="checkbox" value="SE"> SE</label>
+            <label><input type="checkbox" value="TE"> TE</label>
+            <label><input type="checkbox" value="BE"> BE</label>
+          </div>
+        </details>
+        <small class="muted">Select one or more classes. Students of any selected class will see the quiz.</small></div>
       <div><label for="quizStartAt">Quiz Start Date &amp; Time</label>
         <input id="quizStartAt" class="text-input" type="datetime-local">
         <small class="muted">Optional. Students can start only from this date/time. Leave blank to open immediately.</small></div>
@@ -282,6 +303,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=14"></script>
+<script src="/js/app.js?v=15"></script>
 </body>
 </html>
