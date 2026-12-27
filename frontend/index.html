@@ -16,7 +16,7 @@
 </header>
 
 <main class="container">
-  <section class="hero">
+  <section class="hero hidden" id="heroSection">
     <h1>AI Quiz Generator from Notes</h1>
     <p>The Admin adds notes and publishes a quiz with a unique access code. Students log in, enter the code given by the Admin, and attempt it in Proctored Mode.</p>
     <ol class="steps" id="steps"><li class="active">1. Login</li><li>2. Add Notes / Choose Quiz</li><li>3. Attempt Quiz</li><li>4. View Result</li></ol>
@@ -37,14 +37,24 @@
       <p id="loginError" class="error hidden"></p>
       <button id="loginBtn" class="btn primary big" type="submit">Login as Admin</button>
     </form>
-    <div class="demo-box">
-      <strong>Demo accounts</strong>
-      <p>Admin (primary) &mdash; username: <b>akashpandhare8530@gmail.com</b></p>
-      <p>Admin (demo) &mdash; username: <b>admin</b> &nbsp; password: <b>admin123</b></p>
-      <p>Student &mdash; username: <b>student</b> &nbsp; password: <b>student123</b></p>
-      <p>Group members &mdash; use your <b>PRN</b> as the username on the Student Login panel.</p>
-      <button id="fillDemoBtn" class="btn secondary" type="button">Fill Demo Admin Login</button>
-    </div>
+    <p class="muted center">New student?
+      <button id="showSignupBtn" class="link-btn" type="button">Create account</button></p>
+    <form id="signupForm" class="hidden" autocomplete="on">
+      <h3>Create Student Account</h3>
+      <p class="muted">Your request goes to the Admin. You can log in only after the Admin approves your account.</p>
+      <label class="field-label" for="signupName">Full Name</label>
+      <input id="signupName" class="text-input" type="text" autocomplete="name" placeholder="Enter your full name" required>
+      <label class="field-label" for="signupUsername">User ID (PRN)</label>
+      <input id="signupUsername" class="text-input" type="text" placeholder="Enter your PRN / user ID" required>
+      <label class="field-label" for="signupEmail">Email</label>
+      <input id="signupEmail" class="text-input" type="email" autocomplete="email" placeholder="Enter your email" required>
+      <label class="field-label" for="signupPassword">Password</label>
+      <input id="signupPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Create a password (at least 6 characters)" required>
+      <p id="signupError" class="error hidden"></p>
+      <p id="signupMsg" class="success hidden"></p>
+      <button id="signupBtn" class="btn primary big" type="submit">Send Account Request</button>
+      <button id="hideSignupBtn" class="btn secondary big" type="button">Back to Login</button>
+    </form>
   </section>
 
   <section id="studentSection" class="card hidden">
@@ -62,9 +72,33 @@
       <label class="field-label" for="accessCode">Quiz Access Code</label>
       <input id="accessCode" class="text-input code-input" type="text" placeholder="e.g. AB3D-EF7H" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
       <p id="codeError" class="error hidden"></p>
-      <button id="startWithCodeBtn" class="btn primary big" type="submit">Start Quiz</button>
+      <button id="startWithCodeBtn" class="btn primary big" type="submit">Verify Code &amp; Continue</button>
       <button id="cancelCodeBtn" class="btn secondary big" type="button">Cancel</button>
     </form>
+  </section>
+
+
+  <section id="instructionsSection" class="card login-card hidden">
+    <h2>Quiz Instructions</h2>
+    <p class="muted">Quiz: <b id="instructionsQuizTitle"></b><br><span id="instructionsMeta"></span></p>
+    <div class="warning-box">
+      <p><b>Please read carefully before starting:</b></p>
+      <ul>
+        <li>Your <b>camera and microphone will stay ON</b> during the quiz (Proctored Mode).</li>
+        <li>AI detection will watch for a <b>second person</b>, a <b>mobile phone</b>, <b>no face</b> in the camera, and <b>loud audio</b>.</li>
+        <li>Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning.</li>
+        <li>Copy, paste and right-click are disabled during the quiz.</li>
+        <li><b>3 warnings will auto-submit your quiz.</b></li>
+        <li>Nothing is recorded or uploaded; the camera/microphone preview stays in your browser.</li>
+      </ul>
+    </div>
+    <label class="agree-row">
+      <input id="agreeCheckbox" type="checkbox">
+      <span>I agree to the proctoring rules above and I am ready to start the quiz.</span>
+    </label>
+    <p id="instructionsError" class="error hidden"></p>
+    <button id="startQuizBtn" class="btn primary big" type="button" disabled>Start Quiz</button>
+    <button id="cancelInstructionsBtn" class="btn secondary big" type="button">Cancel</button>
   </section>
 
   <section id="inputSection" class="card hidden">
@@ -89,8 +123,9 @@
         </div></div>
       <div><label>Questions</label>
         <select id="count"><option>5</option><option>10</option><option>15</option><option>20</option></select></div>
-      <div><label>Timer</label>
-        <select id="timer"><option value="0">No timer</option><option value="30">30 sec / question</option><option value="60">60 sec / question</option></select></div>
+      <div><label for="timer">Seconds per Question</label>
+        <input id="timer" class="text-input" type="number" min="0" max="600" step="5" value="30">
+        <small class="muted">Total time = questions &times; seconds per question. Enter 0 for no timer.</small></div>
       <div><label>Shuffle Questions</label>
         <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
       <div><label>Proctored Mode</label>
@@ -111,8 +146,35 @@
     <div id="adminQuizList"></div>
   </section>
 
+
+  <section id="adminStudentsSection" class="card hidden">
+    <h2>Student Accounts</h2>
+    <h3>Account Requests (Pending Approval)</h3>
+    <p id="adminStudentsMsg" class="success hidden"></p>
+    <div id="pendingRequests"></div>
+    <h3>Create New Student</h3>
+    <form id="createStudentForm" autocomplete="off">
+      <label class="field-label" for="newStudentName">Student Full Name</label>
+      <input id="newStudentName" class="text-input" type="text" placeholder="e.g. Priya Sharma" required>
+      <label class="field-label" for="newStudentUsername">User ID (PRN)</label>
+      <input id="newStudentUsername" class="text-input" type="text" placeholder="e.g. 2125UCEM2050" required>
+      <label class="field-label" for="newStudentEmail">Email (optional)</label>
+      <input id="newStudentEmail" class="text-input" type="email" placeholder="student@example.com">
+      <label class="field-label" for="newStudentPassword">Password</label>
+      <input id="newStudentPassword" class="text-input" type="text" placeholder="Set a password (at least 6 characters)" required>
+      <p id="createStudentError" class="error hidden"></p>
+      <button class="btn primary big" type="submit">Create Student Account</button>
+    </form>
+    <h3>All Students</h3>
+    <div id="studentList"></div>
+  </section>
+
   <section id="quizSection" class="card hidden">
-    <div class="row space"><h2 id="quizTitle">Quiz</h2><span id="timerDisplay" class="timer hidden"></span></div>
+    <div class="row space"><h2 id="quizTitle">Quiz</h2>
+      <div id="timerBox" class="timer-box hidden">
+        <span id="questionTimerDisplay" class="timer question-timer"></span>
+        <span id="timerDisplay" class="timer"></span>
+      </div></div>
     <div id="proctorBar" class="proctor-bar hidden">
       <div class="proctor-info">
         <span class="proctor-badge">&#128274; Proctored Mode</span>
@@ -120,6 +182,7 @@
         <span id="cameraStatus" class="muted">Camera: starting...</span>
         <span id="micStatus" class="muted">Microphone: starting...</span>
         <span id="detectionStatus" class="muted">AI proctoring: starting detection...</span>
+        <span id="audioStatus" class="muted">Audio: listening for loud sound...</span>
         <span class="mic-level"><span id="micLevelBar"></span></span>
         <small class="muted">Live preview only. Nothing is recorded or uploaded.</small>
       </div>
@@ -132,8 +195,7 @@
     <div id="options"></div>
     <div id="palette" class="palette"></div>
     <div class="row space">
-      <button id="prevBtn" class="btn secondary" type="button">Previous</button>
-      <button id="nextBtn" class="btn secondary" type="button">Next</button>
+      <button id="nextBtn" class="btn primary" type="button">Next Question &#8594;</button>
       <button id="submitBtn" class="btn primary" type="button">Submit Quiz</button>
     </div>
   </section>
@@ -160,7 +222,7 @@
     <div id="history"></div>
   </section>
 </main>
-<script src="/js/proctor-detection.js?v=1"></script>
-<script src="/js/app.js?v=6"></script>
+<script src="/js/proctor-detection.js?v=2"></script>
+<script src="/js/app.js?v=9"></script>
 </body>
 </html>
