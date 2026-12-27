@@ -448,6 +448,13 @@ def generate():
         # using the number of questions actually generated.
         timer = round(total_time / max(1, len(questions))) if total_time else 0
     timer = max(0, min(600, timer))
+    # Admin per-question timer On/Off: Off forces no timer even if a
+    # seconds/total value was also sent.
+    per_question_timer = data.get("per_question_timer")
+    if per_question_timer is None:
+        per_question_timer = timer > 0
+    if not per_question_timer:
+        timer = 0
     def _cohort(value):
         # Checklist dropdown sends a list; older clients send one string.
         # "All Branches"/"All Classes" (or empty) means everyone.
@@ -461,6 +468,8 @@ def generate():
         class_name=_cohort(data.get("classes",
                                     data.get("class_name") or data.get("class"))),
         starts_at=starts_at, ends_at=ends_at,
+        allow_previous=bool(data.get("allow_previous", False)),
+        per_question_timer=bool(per_question_timer),
     )
     # The quiz is now published for students. Answers stay on the server.
     # The access code is returned only here and in the Admin's quiz list,
@@ -469,7 +478,8 @@ def generate():
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "created_at", "access_code",
+                     "proctored", "allow_previous", "per_question_timer",
+                     "created_at", "access_code",
                      "branch", "branches", "class_name", "classes",
                      "starts_at", "ends_at", "schedule_status",
                      "is_open")})
@@ -587,7 +597,8 @@ def verify_quiz_code(quiz_id):
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
                      "timer_per_question", "total_time_seconds",
-                     "proctored", "branch", "branches", "class_name", "classes",
+                     "proctored", "allow_previous", "per_question_timer",
+                     "branch", "branches", "class_name", "classes",
                      "starts_at", "ends_at", "schedule_status",
                      "is_open")})
 
@@ -622,6 +633,8 @@ def start_quiz(quiz_id):
         "timer_per_question": quiz["timer_per_question"],
         "total_time_seconds": quiz["total_time_seconds"],
         "proctored": quiz["proctored"],
+        "allow_previous": quiz["allow_previous"],
+        "per_question_timer": quiz["per_question_timer"],
         "branch": quiz["branch"], "branches": quiz["branches"],
         "class_name": quiz["class_name"], "classes": quiz["classes"],
         "starts_at": quiz["starts_at"], "ends_at": quiz["ends_at"],
@@ -650,7 +663,8 @@ def submit():
         warnings = int(data.get("warnings") or 0)
     except (TypeError, ValueError):
         warnings = 0
-    database.save_attempt(quiz["id"], result, data.get("time_taken_seconds"),
+    result["attempt_id"] = database.save_attempt(
+        quiz["id"], result, data.get("time_taken_seconds"),
                           student=current_user()["username"],
                           warnings=warnings,
                           auto_submitted=bool(data.get("auto_submitted")))

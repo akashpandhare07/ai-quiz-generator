@@ -116,6 +116,8 @@ def init_db():
         _add_column_if_missing(conn, "quizzes", "class_name", "TEXT")
         # Quiz schedule window (ISO 8601 UTC). NULL = no bound, so
         # quizzes published before scheduling stay open at any time.
+        _add_column_if_missing(conn, "quizzes", "allow_previous", "INTEGER DEFAULT 0")
+        _add_column_if_missing(conn, "quizzes", "per_question_timer", "INTEGER")
         _add_column_if_missing(conn, "quizzes", "starts_at", "TEXT")
         _add_column_if_missing(conn, "quizzes", "ends_at", "TEXT")
         # Remove the old seeded demo student (group members are kept).
@@ -466,22 +468,28 @@ def normalize_cohort(value):
 
 def save_quiz(difficulty, questions, title=None, created_by=None,
               timer_per_question=0, proctored=True, branch=None,
-              class_name=None, starts_at=None, ends_at=None):
+              class_name=None, starts_at=None, ends_at=None,
+              allow_previous=False, per_question_timer=None):
     quiz_id = uuid.uuid4().hex[:12]
     with _connect() as conn:
         access_code = _new_access_code(conn)
         conn.execute(
             "INSERT INTO quizzes (id, difficulty, questions, created_at, title,"
             " created_by, timer_per_question, proctored, access_code,"
-            " branch, class_name, starts_at, ends_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " branch, class_name, starts_at, ends_at, allow_previous,"
+            " per_question_timer)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (quiz_id, difficulty, json.dumps(questions),
              datetime.now(timezone.utc).isoformat(),
              title or f"Quiz ({difficulty.title()})", created_by,
              int(timer_per_question or 0), 1 if proctored else 0, access_code,
              normalize_cohort(branch), normalize_cohort(class_name),
              normalize_schedule_time(starts_at),
-             normalize_schedule_time(ends_at)),
+             normalize_schedule_time(ends_at),
+             1 if allow_previous else 0,
+             (1 if int(timer_per_question or 0) > 0 else 0)
+             if per_question_timer is None
+             else (1 if per_question_timer else 0)),
         )
     return quiz_id
 
@@ -496,6 +504,10 @@ def _quiz_summary(row, include_access_code=False):
         "total_time_seconds": (row["timer_per_question"] or 0)
         * len(json.loads(row["questions"])),
         "proctored": bool(row["proctored"]),
+        "allow_previous": bool(row["allow_previous"]),
+        "per_question_timer": bool(row["per_question_timer"])
+        if row["per_question_timer"] is not None
+        else bool(row["timer_per_question"]),
         "branch": normalize_cohort(row["branch"]),
         "branches": parse_cohort_values(row["branch"]),
         "class_name": normalize_cohort(row["class_name"]),
@@ -662,7 +674,9 @@ def recent_attempts(limit=10, student=None):
              " LEFT JOIN users ON users.username = attempts.student COLLATE NOCASE")
     params = []
     if student:
-        query += " WHERE attempts.student = ?"
+        # Case-insensitive: PRN typed/stored in any case must still
+        # show the student's submitted quizzes in My Previous Quizzes.
+        query += " WHERE attempts.student = ? COLLATE NOCASE"
         params.append(student)
     query += " ORDER BY attempts.id DESC LIMIT ?"
     params.append(limit)
