@@ -113,7 +113,26 @@
     return Math.max(rms || 0, (peak || 0) * 0.5);
   }
 
+  // COCO-SSD predictions -> counts. Thresholds are deliberately low:
+  // a phone held at arm's length / a second person partly behind the
+  // student often scores only 0.25-0.4, so the old >0.35 cut missed
+  // both. The tracker streak/cooldown still guards against one-off
+  // false positives for second-person; phone warns on first sighting.
+  function summarizePredictions(preds) {
+    preds = preds || [];
+    var persons = preds.filter(function (p) {
+      return p.class === "person" && p.score > 0.30; });
+    var phones = preds.filter(function (p) {
+      return p.class === "cell phone" && p.score > 0.25; });
+    return { personCount: persons.length,
+             phoneDetected: phones.length > 0,
+             phoneScore: phones.length
+               ? Math.max.apply(null, phones.map(function (p) { return p.score; }))
+               : 0 };
+  }
+
   var api = { evaluateFrame: evaluateFrame, IssueTracker: IssueTracker,
+              summarizePredictions: summarizePredictions,
               LoudAudioMonitor: LoudAudioMonitor, audioLevel: audioLevel };
   global.ProctorDetection = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -92,7 +92,7 @@ const proctor = {
   stream: null, audioCtx: null, micTimer: null, autoSubmitted: false,
   watchdogTimer: null,
   detectTimer: null, detecting: false, faceDetector: null, cocoModel: null,
-  blazeModel: null,
+  blazeModel: null, modelPromise: null, detectRetryTimer: null, frameCanvas: null,
   // A clearly detected mobile phone warns on the first check; a second
   // person needs 2 checks and no-face needs 3 (brief look-downs are OK).
   tracker: window.ProctorDetection
@@ -233,7 +233,8 @@ async function startCameraMic() {
     return;
   }
   try {
-    proctor.stream = await navigator.mediaDevices.getUserMedia({ video: true,
+    proctor.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
       // Auto-gain ON boosts quiet speech so loud talking is actually
       // measurable; echo/noise processing stays off so the voice is
       // not filtered away before it reaches the analyser.
@@ -342,87 +343,129 @@ function startMicLevel(stream) {
 // is sent to the Admin only when a warning is actually given.
 // If neither detector is available (offline / unsupported browser), the
 // quiz continues with camera preview only and the status line says so.
-function loadScript(src, timeoutMs = 10000) {
+function loadScript(src, timeoutMs = 30000) {
+  // Dedupe: a retry must not append the same CDN script again.
+  const existing = document.querySelector(`script[src="${src}"]`);
+  if (existing && existing.dataset.loaded) return Promise.resolve();
   return new Promise((resolve, reject) => {
-    const s = document.createElement("script");
+    const el = existing || document.createElement("script");
     const timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
-    s.src = src;
-    s.onload = () => { clearTimeout(timer); resolve(); };
-    s.onerror = () => { clearTimeout(timer); reject(new Error("load failed")); };
-    document.head.appendChild(s);
+    el.addEventListener("load", () => {
+      clearTimeout(timer); el.dataset.loaded = "1"; resolve();
+    }, { once: true });
+    el.addEventListener("error", () => {
+      clearTimeout(timer); el.remove(); reject(new Error("load failed"));
+    }, { once: true });
+    if (!existing) { el.src = src; document.head.appendChild(el); }
   });
+}
+// Load TF.js + COCO-SSD + BlazeFace once (shared promise). Called as
+// soon as the instructions screen shows, so the ~18 MB lite model is
+// usually ready before the quiz starts instead of loading while the
+// student is already answering. Failures clear the promise so the
+// next call retries (the old code gave up permanently on one slow /
+// failed CDN load, and the heavy mobilenet_v2 weights often never
+// finished on a phone connection - lite loads far faster).
+function loadDetectionModels() {
+  if (proctor.cocoModel && proctor.blazeModel) return Promise.resolve();
+  if (proctor.modelPromise) return proctor.modelPromise;
+  proctor.modelPromise = (async () => {
+    if ("FaceDetector" in window && !proctor.faceDetector) {
+      try { proctor.faceDetector = new window.FaceDetector({ fastMode: false }); }
+      catch { proctor.faceDetector = null; }
+    }
+    // es2017 bundle: the default tf.min.js regenerator-runtime uses
+    // the Function constructor, which our CSP (no unsafe-eval)
+    // blocks - that silently killed all detection in Chrome.
+    // BlazeFace pinned 0.0.7: 0.1.0 does not exist on npm (404).
+    if (!window.tf)
+      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.es2017.min.js");
+    if (window.tf && window.tf.ready) await window.tf.ready();
+    await Promise.allSettled([
+      window.cocoSsd ? Promise.resolve()
+        : loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"),
+      window.blazeface ? Promise.resolve()
+        : loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.0.7/dist/blazeface.min.js"),
+    ]);
+    await Promise.allSettled([
+      (async () => {
+        if (!window.cocoSsd || proctor.cocoModel) return;
+        proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+      })(),
+      (async () => {
+        // BlazeFace runs even when native FaceDetector exists: the two
+        // miss different second faces, and we take the higher count.
+        if (!window.blazeface || proctor.blazeModel) return;
+        proctor.blazeModel = await window.blazeface.load();
+      })(),
+    ]);
+    if (!proctor.cocoModel && !proctor.blazeModel && !proctor.faceDetector)
+      throw new Error("detection models unavailable");
+  })().catch((err) => { proctor.modelPromise = null; throw err; });
+  return proctor.modelPromise;
 }
 async function setupDetection() {
   const status = (t) => { $("detectionStatus").textContent = t; };
-  status("AI proctoring: starting detection...");
-  if ("FaceDetector" in window) {
-    try { proctor.faceDetector = new window.FaceDetector({ fastMode: true }); }
-    catch { proctor.faceDetector = null; }
-  }
-  if (!window.cocoSsd || !window.blazeface) {
-    try {
-      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js");
-      await Promise.allSettled([
-        loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"),
-        // BlazeFace counts faces where the native FaceDetector API is
-        // missing (iPhone Safari): a second person often shows only a
-        // head behind the student, which COCO-SSD "person" misses.
-        loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.1.0/dist/blazeface.min.js"),
-      ]);
-    } catch { /* offline or blocked: native face detection may still work */ }
-  }
-  await Promise.allSettled([
-    (async () => {
-      if (!window.cocoSsd || proctor.cocoModel) return;
-      // mobilenet_v2 is more accurate for small objects like a mobile
-      // phone than the lite model; fall back to lite if it cannot load.
-      try { proctor.cocoModel = await window.cocoSsd.load({ base: "mobilenet_v2" }); }
-      catch {
-        try { proctor.cocoModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" }); }
-        catch { proctor.cocoModel = null; }
-      }
-    })(),
-    (async () => {
-      if (!window.blazeface || proctor.blazeModel || proctor.faceDetector) return;
-      try { proctor.blazeModel = await window.blazeface.load(); }
-      catch { proctor.blazeModel = null; }
-    })(),
-  ]);
+  status("AI proctoring: loading detection models...");
+  try { await loadDetectionModels(); } catch { /* retry below */ }
   if (!proctor.active) return;
   if (!proctor.faceDetector && !proctor.blazeModel && !proctor.cocoModel) {
-    status("AI proctoring: detection not available in this browser (camera preview only)");
+    status("AI proctoring: models loading, retrying...");
+    clearTimeout(proctor.detectRetryTimer);
+    proctor.detectRetryTimer = setTimeout(() => {
+      if (proctor.active) setupDetection();
+    }, 6000);
     return;
+  }
+  // Partial load (e.g. faces only, phone model still missing): start
+  // watching now and keep retrying the missing model in background.
+  if (!proctor.cocoModel) {
+    clearTimeout(proctor.detectRetryTimer);
+    proctor.detectRetryTimer = setTimeout(() => {
+      if (proctor.active) setupDetection();
+    }, 8000);
   }
   status("AI proctoring: watching for second person, mobile phone and no face");
   clearInterval(proctor.detectTimer);
-  proctor.detectTimer = setInterval(runDetection, 800);
+  proctor.detectTimer = setInterval(runDetection, 600);
   runDetection();
+}
+// Draw the full camera frame to a 640px canvas for the models. Passing
+// the <video> element directly gave inconsistent input size across
+// browsers (preview element is small/cropped by CSS); a fixed canvas
+// is what COCO-SSD/BlazeFace expect and keeps small phones visible.
+function detectionFrame(video) {
+  if (!proctor.frameCanvas) proctor.frameCanvas = document.createElement("canvas");
+  const c = proctor.frameCanvas;
+  const w = 640, h = Math.max(240, Math.round(640 * video.videoHeight / video.videoWidth));
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  c.getContext("2d").drawImage(video, 0, 0, w, h);
+  return c;
 }
 async function runDetection() {
   if (!proctor.active || proctor.detecting || !window.ProctorDetection) return;
   const video = $("cameraPreview");
-  if (!video.srcObject || video.readyState < 2) return;
+  if (!video.srcObject || video.readyState < 2 || !video.videoWidth) return;
   proctor.detecting = true;
   try {
+    const frame = detectionFrame(video);
     let faceCount = null, personCount = null, phoneDetected = false, phoneScore = 0;
+    const faceCounts = [];
     if (proctor.faceDetector) {
-      try { faceCount = (await proctor.faceDetector.detect(video)).length; }
-      catch { faceCount = null; }
-    } else if (proctor.blazeModel) {
-      try {
-        faceCount = (await proctor.blazeModel.estimateFaces(video, false)).length;
-      } catch { faceCount = null; }
+      try { faceCounts.push((await proctor.faceDetector.detect(frame)).length); }
+      catch { /* native detector hiccup: BlazeFace may still count */ }
     }
+    if (proctor.blazeModel) {
+      try {
+        faceCounts.push((await proctor.blazeModel.estimateFaces(frame, false)).length);
+      } catch { /* keep native count */ }
+    }
+    if (faceCounts.length) faceCount = Math.max(...faceCounts);
     if (proctor.cocoModel) {
       try {
-        // Low thresholds: phones are small and a second person is often
-        // partly hidden behind the student, so both were missed at the
-        // old 0.5-0.6 scores. Person/phone above 0.35 counts.
-        const preds = await proctor.cocoModel.detect(video, 20, 0.25);
-        personCount = preds.filter((p) => p.class === "person" && p.score > 0.35).length;
-        const phones = preds.filter((p) => p.class === "cell phone" && p.score > 0.35);
-        phoneDetected = phones.length > 0;
-        phoneScore = phones.length ? Math.max(...phones.map((p) => p.score)) : 0;
+        const preds = await proctor.cocoModel.detect(frame, 20, 0.2);
+        ({ personCount, phoneDetected, phoneScore } =
+          window.ProctorDetection.summarizePredictions(preds));
       } catch { personCount = null; }
     }
     if (!proctor.active) return;
@@ -444,6 +487,7 @@ async function runDetection() {
 }
 function stopDetection() {
   clearInterval(proctor.detectTimer); proctor.detectTimer = null;
+  clearTimeout(proctor.detectRetryTimer); proctor.detectRetryTimer = null;
   proctor.detecting = false;
   if (proctor.tracker) proctor.tracker.reset();
   if (proctor.loudMonitor) proctor.loudMonitor.reset();
@@ -1377,6 +1421,7 @@ function showInstructions(meta, code) {
   $("startQuizBtn").disabled = true;
   $("instructionsError").classList.add("hidden");
   showPanel("instructionsSection");
+  if (meta.proctored) loadDetectionModels().catch(() => {});
   setStep(1);
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
