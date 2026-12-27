@@ -40,6 +40,9 @@ API:
                             student account request for Admin approval
   POST /api/admin/students  create an approved student (admin)
   GET  /api/admin/students  all students + signup requests (admin)
+  DELETE /api/admin/students/<username>  remove a student account
+                            (admin; login blocked, past attempts and
+                            warning photo proof kept in history)
   POST /api/admin/signup-requests/<username>/approve|reject (admin)
   POST /api/quizzes/<id>/verify-code  check access code, quiz meta only
                             (student; questions need agree + start)
@@ -91,7 +94,18 @@ for _asset in ("index.html", os.path.join("css", "style.css"),
 
 def current_user():
     user = session.get("user")
-    return user if isinstance(user, dict) and user.get("username") else None
+    if not isinstance(user, dict) or not user.get("username"):
+        return None
+    # Re-check the session against the database so an account the
+    # Admin has removed (or that is no longer approved) cannot keep
+    # using an already-open session.
+    fresh = database.get_user(user["username"])
+    if (not fresh or fresh.get("status") != "approved"
+            or fresh.get("role") != user.get("role")):
+        session.clear()
+        return None
+    session["user"] = fresh
+    return fresh
 
 
 def login_required(*roles):
@@ -304,6 +318,33 @@ def admin_students():
     return jsonify({
         "students": students,
         "pending_requests": [s for s in students if s["status"] == "pending"],
+    })
+
+
+@app.delete("/api/admin/students/<username>")
+@login_required("admin")
+def admin_delete_student(username):
+    """Admin removes a student account.
+
+    The student can no longer log in and disappears from the student
+    list. Past attempts and warning photo proof are kept in history.
+    Admin accounts cannot be removed through this endpoint.
+    """
+    deleted = database.delete_student(username)
+    if not deleted:
+        return jsonify({"error": "Student not found. The account may "
+                        "already be removed."}), 404
+    return jsonify({
+        "status": "deleted",
+        "username": deleted["username"],
+        "display_name": deleted["display_name"],
+        "attempts_kept": deleted["attempts_kept"],
+        "warnings_kept": deleted["warnings_kept"],
+        "message": f"Student removed: {deleted['display_name']} "
+                   f"({deleted['username']}). They can no longer log in. "
+                   f"Past attempts ({deleted['attempts_kept']}) and "
+                   f"warning photo proof ({deleted['warnings_kept']}) "
+                   f"are kept in history.",
     })
 
 
