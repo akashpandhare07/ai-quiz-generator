@@ -492,6 +492,129 @@ $("logoutBtn").onclick = async () => {
   currentUser = null; quiz = null; lastResult = null;
   showLogin();
 };
+// ---- Admin notifications (bell icon + badge) ---------------------------
+// The bell shows pending student account requests + warnings the Admin
+// has not seen yet. It polls the server every 15 seconds (and on tab
+// focus), so a new request/warning appears without refreshing the page.
+// Clicking a notification row opens the relevant panel; opening Warning
+// Proof marks warnings as seen and clears that part of the badge.
+let notifTimer = null;
+let notifCounts = { pending_requests: 0, new_warnings: 0, total: 0,
+                    latest_warning_id: 0 };
+let currentPanelId = null;
+function seenWarningKey() {
+  return "aiQuizSeenWarningId:" +
+    (currentUser ? currentUser.username : "admin");
+}
+function seenWarningId() {
+  try { return Math.max(0, parseInt(
+    localStorage.getItem(seenWarningKey()) || "0", 10) || 0); }
+  catch { return 0; }
+}
+function badgeText(n) { return n > 99 ? "99+" : String(n); }
+function updateNavBadges() {
+  const counts = { adminStudentsSection: notifCounts.pending_requests,
+                   adminWarningsSection: notifCounts.new_warnings };
+  document.querySelectorAll("#panelNav [data-panel]").forEach((btn) => {
+    btn.querySelectorAll(".nav-badge").forEach((b) => b.remove());
+    const n = counts[btn.dataset.panel] || 0;
+    if (n > 0) {
+      const badge = document.createElement("span");
+      badge.className = "nav-badge";
+      badge.textContent = badgeText(n);
+      btn.appendChild(badge);
+    }
+  });
+}
+function renderNotifications() {
+  const total = notifCounts.total || 0;
+  $("notifBadge").textContent = badgeText(total);
+  $("notifBadge").classList.toggle("hidden", total <= 0);
+  $("notifBtn").setAttribute("aria-label", total > 0
+    ? `Notifications: ${notifCounts.pending_requests} new account ` +
+      `requests, ${notifCounts.new_warnings} new warnings`
+    : "Notifications: no new notifications");
+  $("notifRequestsCount").textContent =
+    badgeText(notifCounts.pending_requests || 0);
+  $("notifWarningsCount").textContent =
+    badgeText(notifCounts.new_warnings || 0);
+  $("notifRequestsCount").classList.toggle(
+    "zero", !(notifCounts.pending_requests > 0));
+  $("notifWarningsCount").classList.toggle(
+    "zero", !(notifCounts.new_warnings > 0));
+  $("notifEmpty").classList.toggle("hidden", total > 0);
+  updateNavBadges();
+}
+async function fetchNotifications() {
+  if (!currentUser || currentUser.role !== "admin") return;
+  try {
+    const previousPending = notifCounts.pending_requests;
+    notifCounts = await api(
+      `/api/admin/notifications?since_warning_id=${seenWarningId()}`);
+    renderNotifications();
+    // Already looking at Warning Proof: show the new warning live
+    // (loadWarningProof then marks it seen and clears the badge).
+    if (currentPanelId === "adminWarningsSection" &&
+        notifCounts.new_warnings > 0) loadWarningProof();
+    // Already looking at Student Accounts and a request just arrived:
+    // show it live. Only on a count change, so polling never wipes a
+    // form the Admin is typing in.
+    if (currentPanelId === "adminStudentsSection" &&
+        notifCounts.pending_requests !== previousPending)
+      loadAdminStudents();
+  } catch { /* keep the last known counts; next poll retries */ }
+}
+function startNotificationPolling() {
+  stopNotificationPolling();
+  fetchNotifications();
+  notifTimer = setInterval(fetchNotifications, 15000);
+}
+function stopNotificationPolling() {
+  if (notifTimer) clearInterval(notifTimer);
+  notifTimer = null;
+  $("notifDropdown").classList.add("hidden");
+  $("notifBtn").setAttribute("aria-expanded", "false");
+}
+function markWarningsSeen(latestId) {
+  const latest = Math.max(seenWarningId(),
+    Number(latestId) || 0, notifCounts.latest_warning_id || 0);
+  try { localStorage.setItem(seenWarningKey(), String(latest)); }
+  catch { /* badge still clears for this session below */ }
+  notifCounts = { ...notifCounts, new_warnings: 0,
+                  latest_warning_id: latest,
+                  total: notifCounts.pending_requests || 0 };
+  renderNotifications();
+}
+$("notifBtn").onclick = (e) => {
+  e.stopPropagation();
+  const dropdown = $("notifDropdown");
+  const opening = dropdown.classList.contains("hidden");
+  dropdown.classList.toggle("hidden", !opening);
+  $("notifBtn").setAttribute("aria-expanded", String(opening));
+  if (opening) fetchNotifications();
+};
+document.querySelectorAll("[data-notif-panel]").forEach((btn) => {
+  btn.onclick = () => {
+    $("notifDropdown").classList.add("hidden");
+    $("notifBtn").setAttribute("aria-expanded", "false");
+    showPanel(btn.dataset.notifPanel);
+    if (btn.dataset.notifPanel === "adminStudentsSection")
+      loadAdminStudents();
+    if (btn.dataset.notifPanel === "adminWarningsSection")
+      loadWarningProof();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+});
+document.addEventListener("click", (e) => {
+  if (!$("notifWrap").contains(e.target)) {
+    $("notifDropdown").classList.add("hidden");
+    $("notifBtn").setAttribute("aria-expanded", "false");
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) fetchNotifications();
+});
+
 // Only ONE panel is visible at a time: showing a panel hides every
 // other panel, so the next/other panels never appear below it.
 const PANEL_IDS = ["loginSection", "inputSection", "studentSection",
@@ -507,6 +630,7 @@ const DASHBOARD_PANELS = {
             ["historySection", "My Previous Quizzes"]],
 };
 function showPanel(panelId) {
+  currentPanelId = panelId;
   PANEL_IDS.forEach((id) => $(id).classList.toggle("hidden", id !== panelId));
   $("heroSection").classList.add("hidden");
   const nav = $("panelNav");
@@ -525,10 +649,13 @@ function showPanel(panelId) {
         window.scrollTo({ top: 0, behavior: "smooth" });
       };
     });
+    updateNavBadges();
   }
 }
 function showLogin() {
   pendingQuiz = null;
+  stopNotificationPolling();
+  $("notifWrap").classList.add("hidden");
   showPanel("loginSection");
   $("userBadge").classList.add("hidden");
   $("logoutBtn").classList.add("hidden");
@@ -544,6 +671,11 @@ function showDashboard() {
       ? ` <span class="role-pill">${esc(currentUser.branch)} / ${esc(currentUser.class_name || "-")}</span>` : "");
   $("userBadge").classList.remove("hidden");
   $("logoutBtn").classList.remove("hidden");
+  // Notification bell is Admin-only; polling starts on login and
+  // stops on logout (showLogin).
+  $("notifWrap").classList.toggle("hidden", !isAdmin);
+  if (isAdmin) startNotificationPolling();
+  else stopNotificationPolling();
   setStep(1);
   loadQuizLists();
   if (isAdmin) loadAdminStudents();
@@ -739,6 +871,7 @@ async function decideSignup(username, action) {
     $("adminStudentsMsg").textContent = res.message;
     $("adminStudentsMsg").classList.remove("hidden");
     await loadAdminStudents();
+    fetchNotifications();
   } catch (e) { alert(e.message); }
 }
 let editingStudentUsername = null;
@@ -1286,6 +1419,12 @@ async function loadWarningProof() {
   try {
     const { warnings } = await api("/api/admin/warnings");
     $("warningProofList").innerHTML = proofGrid(warnings, true);
+    // Viewing Warning Proof marks warnings as seen (clears the badge).
+    // Background refreshes from other panels must not clear it.
+    if (currentPanelId === "adminWarningsSection") {
+      markWarningsSeen(warnings.reduce(
+        (max, w) => Math.max(max, Number(w.id) || 0), 0));
+    }
   } catch (e) { $("warningProofList").innerHTML = `<p class="error">${esc(e.message)}</p>`; }
 }
 $("refreshWarningsBtn").onclick = loadWarningProof;
