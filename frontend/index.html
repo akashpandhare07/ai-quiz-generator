@@ -411,6 +411,30 @@
     <div id="warningProofList"></div>
   </section>
 
+  <section id="adminSettingsSection" class="card hidden">
+    <h2>Admin Settings</h2>
+    <p class="muted">Change your Admin username, email and password.
+    Your <b>current password is required</b> to save any change.
+    From your next login, use the new username/email and password.</p>
+    <p class="muted">Current username: <b id="adminSettingsCurrent"></b></p>
+    <form id="adminSettingsForm" autocomplete="off">
+      <label class="field-label" for="adminSettingsUsername">New Username</label>
+      <input id="adminSettingsUsername" class="text-input" type="text" autocomplete="username" maxlength="80" placeholder="e.g. akash.admin or you@example.com" required>
+      <small class="muted">You can log in with this username or with your email below.</small>
+      <label class="field-label" for="adminSettingsEmail">Email</label>
+      <input id="adminSettingsEmail" class="text-input" type="email" autocomplete="email" maxlength="160" placeholder="you@example.com" required>
+      <label class="field-label" for="adminSettingsCurrentPassword">Current Password</label>
+      <input id="adminSettingsCurrentPassword" class="text-input" type="password" autocomplete="current-password" placeholder="Enter your current password" required>
+      <label class="field-label" for="adminSettingsNewPassword">New Password <span class="muted">(leave blank to keep current password)</span></label>
+      <input id="adminSettingsNewPassword" class="text-input" type="password" autocomplete="new-password" placeholder="New password (at least 8 characters)">
+      <label class="field-label" for="adminSettingsConfirmPassword">Confirm New Password</label>
+      <input id="adminSettingsConfirmPassword" class="text-input" type="password" autocomplete="new-password" placeholder="Type the new password again">
+      <p id="adminSettingsError" class="error hidden"></p>
+      <p id="adminSettingsMsg" class="success hidden"></p>
+      <button class="btn primary big" type="submit">Save Admin Settings</button>
+    </form>
+  </section>
+
   <section id="studentDetailSection" class="card hidden">
     <div class="row space"><h2 id="studentDetailTitle">Student Information</h2>
       <button id="backToStudentsBtn" class="btn secondary" type="button">&#8592; Back to Students</button></div>
@@ -423,6 +447,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=4"></script>
-<script src="/js/app.js?v=29"></script>
+<script src="/js/app.js?v=30"></script>
 </body>
 </html>
