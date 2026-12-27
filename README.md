@@ -10,6 +10,13 @@ history in a database.
 - Content analysis: word count, sentence count, key concepts, reading time
 - Difficulty levels (Easy / Medium / Hard), 5-20 questions, optional timer
 - One-question-at-a-time quiz screen with progress bar and question palette
+- Proctored Mode (on by default): fullscreen quiz, live camera and
+  microphone preview with mic level meter, tab-switch / focus-loss /
+  fullscreen-exit / camera-or-microphone-off warnings, copy, paste and
+  right-click disabled, and auto-submit after 3 warnings. The camera and
+  microphone are used for the live preview only; nothing is recorded or
+  uploaded, and both are switched off when the quiz ends
+- Back to Home / New Quiz buttons at the top and bottom of the result screen
 - Server-side evaluation: correct answers are never sent to the browser
 - Result analytics with grade, answer-wise review, download and print report
 - Attempt history stored in SQLite
