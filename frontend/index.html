@@ -125,12 +125,16 @@
         <select id="count"><option>5</option><option>10</option><option>15</option><option>20</option></select></div>
       <div><label for="timer">Seconds per Question</label>
         <input id="timer" class="text-input" type="number" min="0" max="600" step="5" value="30">
-        <small class="muted">Total time = questions &times; seconds per question. Enter 0 for no timer.</small></div>
+        <small class="muted">Time for each question. Enter 0 for no timer.</small></div>
+      <div><label for="totalTime">Total Quiz Time (minutes)</label>
+        <input id="totalTime" class="text-input" type="number" min="0" max="200" step="0.5" value="2.5">
+        <small class="muted">Set the total time for the whole quiz, or set seconds per question above &mdash; both stay in sync.</small></div>
       <div><label>Shuffle Questions</label>
         <select id="shuffle"><option value="1">Yes</option><option value="0">No</option></select></div>
       <div><label>Proctored Mode</label>
         <select id="proctored"><option value="1" selected>On (camera + microphone)</option><option value="0">Off</option></select></div>
     </div>
+    <p id="totalTimeSummary" class="success-box"></p>
     <p class="muted proctor-note">Proctored Mode: the quiz opens in fullscreen with a live camera and microphone preview.
     AI detection in the student's browser warns if a second person or a mobile phone is seen in the camera, or if no face is detected.
     Tab switching, leaving fullscreen, or turning the camera/microphone off also gives a warning; 3 warnings auto-submit the quiz.
@@ -143,6 +147,7 @@
   <section id="adminQuizzesSection" class="card hidden">
     <div class="row space"><h2>Published Quizzes</h2>
       <button id="refreshAdminQuizzesBtn" class="btn secondary" type="button">Refresh</button></div>
+    <p id="adminQuizMsg" class="success hidden"></p>
     <div id="adminQuizList"></div>
   </section>
 
@@ -223,6 +228,6 @@
   </section>
 </main>
 <script src="/js/proctor-detection.js?v=2"></script>
-<script src="/js/app.js?v=9"></script>
+<script src="/js/app.js?v=10"></script>
 </body>
 </html>
