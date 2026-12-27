@@ -59,34 +59,42 @@
     this.streakType = null; this.streak = 0; this.lastWarnedAt = {};
   };
 
-  // Loud-audio monitor: warns only when the microphone level stays
-  // above `threshold` (RMS, 0..1) continuously for `sustainedMs`, so a
-  // short cough or one word does not warn but talking/shouting or a
-  // loud phone nearby does. Cooldown prevents warning spam.
+  // Loud-audio monitor: counts loud time cumulatively. Normal speech
+  // fluctuates and has brief pauses, so a short dip (graceMs) does not
+  // reset the count; only sustained quiet does. A cough/short word
+  // therefore does not warn, but talking/shouting does. The warning
+  // goes through the same addWarning() path as every other warning,
+  // so it counts toward the 3-warning auto-submit.
   function LoudAudioMonitor(options) {
     options = options || {};
-    this.threshold = options.threshold == null ? 0.25 : options.threshold;
-    this.sustainedMs = options.sustainedMs == null ? 2000 : options.sustainedMs;
+    this.threshold = options.threshold == null ? 0.08 : options.threshold;
+    this.sustainedMs = options.sustainedMs == null ? 1500 : options.sustainedMs;
+    this.graceMs = options.graceMs == null ? 600 : options.graceMs;
     this.cooldownMs = options.cooldownMs == null ? 15000 : options.cooldownMs;
-    this.loudSince = null;
-    this.lastWarnedAt = null;
+    this.loudMs = 0; this.quietMs = 0;
+    this.lastAt = null; this.wasLoud = false; this.lastWarnedAt = null;
   }
-  // level: RMS 0..1. Returns an issue object when a warning is due.
   LoudAudioMonitor.prototype.observe = function (level, now) {
     now = now == null ? Date.now() : now;
-    if (!(level > this.threshold)) { this.loudSince = null; return null; }
-    if (this.loudSince == null) this.loudSince = now;
-    if (now - this.loudSince < this.sustainedMs) return null;
-    if (this.lastWarnedAt != null && now - this.lastWarnedAt < this.cooldownMs) {
+    var dt = this.lastAt == null ? 0 : Math.max(0, Math.min(2500, now - this.lastAt));
+    this.lastAt = now;
+    if (level > this.threshold) {
+      if (this.wasLoud) this.loudMs += dt;
+      this.quietMs = 0; this.wasLoud = true;
+    } else {
+      this.quietMs += dt; this.wasLoud = false;
+      if (this.quietMs > this.graceMs) this.loudMs = 0;
       return null;
     }
-    this.lastWarnedAt = now;
-    this.loudSince = null;
+    if (this.loudMs < this.sustainedMs) return null;
+    if (this.lastWarnedAt != null && now - this.lastWarnedAt < this.cooldownMs) return null;
+    this.lastWarnedAt = now; this.loudMs = 0; this.quietMs = 0;
     return { type: "loud-audio",
              reason: "Loud audio detected. Please stay silent during the quiz" };
   };
   LoudAudioMonitor.prototype.reset = function () {
-    this.loudSince = null; this.lastWarnedAt = null;
+    this.loudMs = 0; this.quietMs = 0; this.lastAt = null;
+    this.wasLoud = false; this.lastWarnedAt = null;
   };
 
   var api = { evaluateFrame: evaluateFrame, IssueTracker: IssueTracker,

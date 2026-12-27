@@ -10,7 +10,9 @@ let difficulty = "medium", quiz = null, current = 0, answers = [];
 let timerId = null, secondsLeft = 0, startedAt = 0, lastResult = null;
 let questionSecondsLeft = [], lastTickAt = 0;
 let currentUser = null, loginRole = "admin", pendingQuiz = null;
-let quizSettings = { timer_per_question: 0, proctored: true };
+let quizSettings = { timer_per_question: 0, proctored: true, allow_previous: false };
+let expiredQuestions = new Set();
+const LOUD_THRESHOLD = 0.08;
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -34,7 +36,8 @@ const proctor = {
     : null,
   loudMonitor: window.ProctorDetection
     ? new window.ProctorDetection.LoudAudioMonitor(
-        { threshold: 0.2, sustainedMs: 2000, cooldownMs: 15000 })
+        { threshold: LOUD_THRESHOLD, sustainedMs: 1500, graceMs: 600,
+          cooldownMs: 15000 })
     : null,
 };
 
@@ -129,7 +132,9 @@ async function startCameraMic() {
     return;
   }
   try {
-    proctor.stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    proctor.stream = await navigator.mediaDevices.getUserMedia({ video: true,
+      audio: { echoCancellation: false, noiseSuppression: false,
+               autoGainControl: false } });
   } catch {
     $("cameraStatus").textContent = "Camera: access denied / off";
     $("micStatus").textContent = "Microphone: access denied / off";
@@ -165,8 +170,10 @@ function startMicLevel(stream) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     proctor.audioCtx = new Ctx();
+    if (proctor.audioCtx.state === "suspended")
+      proctor.audioCtx.resume().catch(() => {});
     const analyser = proctor.audioCtx.createAnalyser();
-    analyser.fftSize = 256;
+    analyser.fftSize = 2048; analyser.smoothingTimeConstant = 0.3;
     proctor.audioCtx.createMediaStreamSource(stream).connect(analyser);
     const data = new Uint8Array(analyser.frequencyBinCount);
     proctor.micTimer = setInterval(() => {
@@ -179,13 +186,13 @@ function startMicLevel(stream) {
       });
       const rms = Math.sqrt(sumSq / data.length); // 0..1 loudness
       $("micLevelBar").style.width = `${Math.min(100, peak * 2)}%`;
-      $("micLevelBar").style.background = rms > 0.2 ? "var(--bad)" : "var(--ok)";
+      $("micLevelBar").style.background = rms > LOUD_THRESHOLD ? "var(--bad)" : "var(--ok)";
       if (proctor.active && proctor.loudMonitor) {
         const issue = proctor.loudMonitor.observe(rms);
         if (issue) {
           $("audioStatus").textContent = "Audio: loud sound detected (warning given)";
           addWarning(issue.reason, issue.type || "loud-audio");
-        } else if (rms > 0.2) {
+        } else if (rms > LOUD_THRESHOLD) {
           $("audioStatus").textContent = "Audio: too loud, please stay silent...";
         } else {
           $("audioStatus").textContent = "Audio: normal";
@@ -544,7 +551,7 @@ async function loadQuizLists() {
     const { quizzes } = await api("/api/quizzes");
     const meta = (q) =>
       `${esc(q.difficulty)} &middot; ${q.question_count} questions &middot; ` +
-      `${timerText(q)} &middot; ` +
+      `${timerText(q)} &middot; Previous: ${q.allow_previous ? "Allowed" : "Not allowed"} &middot; ` +
       `Proctored: ${q.proctored ? "On" : "Off"} &middot; ${esc(cohortText(q))}<br>` +
       `${esc(scheduleText(q))} &middot; <b>${esc(scheduleStatusLabel(q))}</b><br>` +
       `Published ${new Date(q.created_at).toLocaleString()}`;
@@ -736,6 +743,7 @@ function showInstructions(meta, code) {
   $("instructionsQuizTitle").textContent = meta.title || "Quiz";
   $("instructionsMeta").textContent =
     `${meta.question_count} questions - ${timerText(meta)} - ` +
+    `Previous question: ${meta.allow_previous ? "allowed" : "not allowed"} - ` +
     `${scheduleText(meta)} - ` +
     `Proctored Mode: ${meta.proctored ? "On (camera + microphone)" : "Off"}`;
   $("agreeCheckbox").checked = false;
@@ -754,7 +762,9 @@ $("startQuizBtn").onclick = async () => {
       body: JSON.stringify({ access_code: pendingQuiz.access_code, agreed: true }),
     });
     pendingQuiz = null;
-    quizSettings = { timer_per_question: quiz.timer_per_question, proctored: quiz.proctored };
+    quizSettings = { timer_per_question: quiz.timer_per_question,
+      proctored: quiz.proctored, allow_previous: !!quiz.allow_previous };
+    expiredQuestions = new Set();
     answers = Array(quiz.questions.length).fill(null);
     questionSecondsLeft = Array(quiz.questions.length)
       .fill(Number(quiz.timer_per_question || 0));
@@ -870,7 +880,14 @@ function syncPerQuestionFromTotal() {
   $("totalTime").value = total ? String(Math.round((total / 60) * 100) / 100) : "0";
 }
 let lastTimeField = "timer";
-$("timer").addEventListener("input", () => { lastTimeField = "timer"; syncTotalFromPerQuestion(); });
+$("timer").addEventListener("input", () => { lastTimeField = "timer"; syncTotalFromPerQuestion();
+$("perQuestionTimer").onchange = () => {
+  const on = $("perQuestionTimer").value === "1";
+  $("timer").disabled = !on; $("totalTime").disabled = !on;
+  if (!on) $("totalTimeSummary").innerHTML =
+    "<b>Total quiz time: No timer</b> (per-question timer is Off)";
+  else syncTotalFromPerQuestion();
+}; });
 $("count").addEventListener("change", syncTotalFromPerQuestion);
 $("totalTime").addEventListener("input", () => { lastTimeField = "totalTime"; });
 $("totalTime").addEventListener("change", syncPerQuestionFromTotal);
@@ -895,8 +912,12 @@ $("generateBtn").onclick = async () => {
     const published = await api("/api/generate", { method: "POST", body: JSON.stringify({
       notes: $("notes").value, title: $("quizTitleInput").value.trim(), difficulty,
       count: Number($("count").value), shuffle: $("shuffle").value === "1",
-      timer_per_question: Math.max(0, Math.min(600, Number($("timer").value) || 0)),
-      total_time_seconds: Math.round((Number($("totalTime").value) || 0) * 60),
+      per_question_timer: $("perQuestionTimer").value === "1",
+      allow_previous: $("allowPrevious").value === "1",
+      timer_per_question: $("perQuestionTimer").value === "1"
+        ? Math.max(0, Math.min(600, Number($("timer").value) || 0)) : 0,
+      total_time_seconds: $("perQuestionTimer").value === "1"
+        ? Math.round((Number($("totalTime").value) || 0) * 60) : 0,
       proctored: $("proctored").value === "1",
       branches: selectedChecklist("quizBranch", "All Branches"),
       classes: selectedChecklist("quizClass", "All Classes"),
@@ -953,7 +974,9 @@ function startTimer() {
     questionSecondsLeft[current] =
       Math.max(0, (questionSecondsLeft[current] || 0) - elapsed);
     updateTimerDisplay();
-    if (questionSecondsLeft[current] <= 0) {
+    if (questionSecondsLeft[current] <= 0 &&
+        !expiredQuestions.has(current)) {
+      expiredQuestions.add(current);
       // Time for this question is over: move on automatically, or
       // auto-submit if this was the last question.
       if (current < quiz.questions.length - 1) {
@@ -980,28 +1003,42 @@ function renderQuestion() {
     btn.onclick = () => { answers[current] = opt; renderQuestion(); };
     $("options").appendChild(btn);
   });
-  // Status palette only: one question at a time, Next only, there is
-  // no going back to a previous question.
+  // Palette: clickable only if Admin allowed going back.
   $("palette").innerHTML = "";
   quiz.questions.forEach((_, i) => {
-    const b = document.createElement("span");
+    const b = document.createElement(
+      quizSettings.allow_previous ? "button" : "span");
+    if (quizSettings.allow_previous) b.type = "button";
     b.textContent = i + 1;
     b.className = "palette-dot " + (answers[i] ? "answered " : "") +
       (i === current ? "current" : "");
+    if (quizSettings.allow_previous)
+      b.onclick = () => { current = i; renderQuestion(); };
     $("palette").appendChild(b);
   });
+  // Expired (timed-out) questions can be viewed but not changed.
+  if (expiredQuestions.has(current))
+    document.querySelectorAll("#options .option")
+      .forEach((b) => { b.disabled = true; });
   const isLast = current === quiz.questions.length - 1;
   $("nextBtn").classList.toggle("hidden", isLast);
-  $("submitBtn").classList.toggle("hidden", !isLast);
+  // Submit is visible during the whole quiz, on every question.
+  $("submitBtn").classList.remove("hidden");
+  $("prevBtn").classList.toggle("hidden",
+    !(quizSettings.allow_previous && current > 0));
   updateTimerDisplay();
 }
 $("nextBtn").onclick = () => {
   if (!quiz || current >= quiz.questions.length - 1) return;
-  if (!answers[current] &&
+  if (!answers[current] && !quizSettings.allow_previous &&
       !confirm("You have not answered this question. You cannot come back " +
                "to it. Move to the next question?")) return;
   current++;
   renderQuestion();
+};
+$("prevBtn").onclick = () => {
+  if (!quiz || !quizSettings.allow_previous || current <= 0) return;
+  current--; renderQuestion();
 };
 $("submitBtn").onclick = () => {
   const left = answers.filter((a) => !a).length;
@@ -1044,7 +1081,7 @@ async function submitQuiz() {
       `<div class="review-item ${r.status}"><p><b>Q${i + 1}.</b> ${r.question}</p>
        <p>Your answer: <b>${r.selected || "Not attempted"}</b></p>
        <p>Correct answer: <b>${r.correct_answer}</b></p></div>`).join("");
-    loadHistory();
+    await loadHistory();
   } catch (e) { submitting = false; alert(e.message); }
 }
 
@@ -1093,7 +1130,11 @@ async function loadHistory() {
       ? attemptsTable(attempts, isAdmin)
       : `<p class="muted">${isAdmin ? "No quiz attempts yet."
           : "You have not attempted any quiz yet. Your previous quizzes and marks will appear here."}</p>`;
-  } catch { /* history is optional */ }
+  } catch (e) {
+    $("history").innerHTML =
+      `<p class="error">Could not load previous quizzes: ${esc(e.message)} ` +
+      `Please tap Refresh.</p>`;
+  }
 }
 $("refreshHistoryBtn").onclick = loadHistory;
 
