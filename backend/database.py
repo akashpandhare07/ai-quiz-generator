@@ -13,31 +13,44 @@ DB_PATH = os.environ.get(
     "DATABASE_PATH", os.path.join(os.path.dirname(__file__), "quiz.db")
 )
 
-# Demo accounts for classroom demonstration. Passwords are only ever
-# stored as salted hashes in the database.
-DEMO_USERS = (
-    ("admin", "admin123", "admin", "Administrator"),
-)
-# Old seeded demo student removed: real students are the group members
-# below plus Admin-approved signups. init_db deletes the legacy row.
+# SECURITY: no passwords in source code (this repo is public).
+# Seed-account passwords come from environment variables only:
+#   PRIMARY_ADMIN_PASSWORD   primary Admin password
+#   DEMO_ADMIN_PASSWORD      optional demo Admin ("admin"); if unset,
+#                            the demo Admin account is removed
+#   GROUP_MEMBER_PASSWORDS   JSON object {PRN: password} for the
+#                            group-member student accounts below
+# An existing account keeps its current password when its env var is
+# unset (so a deploy never locks anyone out); when the env var IS set
+# it is the source of truth, so rotating a password = change the env
+# var and restart. A missing account is created only if its env
+# password is set. Set these on the host BEFORE the database is ever
+# reset, or seed accounts cannot be recreated.
+DEMO_ADMIN_USERNAME = "admin"
+PRIMARY_ADMIN_USERNAME = os.environ.get(
+    "PRIMARY_ADMIN_USERNAME", "akashpandhare8530@gmail.com")
+PRIMARY_ADMIN_NAME = "Akash Rajendra Pandhare"
 
-# Primary Admin account (the demo admin above is kept as a fallback).
-PRIMARY_ADMIN_USERS = (
-    ("akashpandhare8530@gmail.com", "Akash@8530", "admin",
-     "Akash Rajendra Pandhare"),
-)
-
-# Group member student accounts: PRN is the user ID, password is the
-# member's first name followed by @123 (e.g. Akash@123). All four are
-# CSE branch, TE class, so quizzes scheduled for CSE/TE reach them.
+# Group member student accounts (PRN = user ID, CSE branch, TE class,
+# so quizzes scheduled for CSE/TE reach them). Names/PRNs are not
+# secret; their passwords are (see GROUP_MEMBER_PASSWORDS above).
 GROUP_MEMBER_BRANCH = "CSE"
 GROUP_MEMBER_CLASS = "TE"
 GROUP_MEMBER_USERS = (
-    ("2125UCEM2048", "Akash@123", "student", "Akash Rajendra Pandhare"),
-    ("2125UCEM2049", "Tanmay@123", "student", "Tanmay Manik Masal"),
-    ("2125UCEM2092", "Abhiraj@123", "student", "Abhiraj Sandip Rahane"),
-    ("2125UCEM2035", "Rushikesh@123", "student", "Rushikesh Mothyabhau Pansare"),
+    ("2125UCEM2048", "Akash Rajendra Pandhare"),
+    ("2125UCEM2049", "Tanmay Manik Masal"),
+    ("2125UCEM2092", "Abhiraj Sandip Rahane"),
+    ("2125UCEM2035", "Rushikesh Mothyabhau Pansare"),
 )
+
+
+def _group_member_passwords():
+    try:
+        data = json.loads(os.environ.get("GROUP_MEMBER_PASSWORDS") or "{}")
+    except ValueError:
+        print("WARNING: GROUP_MEMBER_PASSWORDS is not valid JSON; ignored.")
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _hash_password(password):
@@ -47,6 +60,12 @@ def _hash_password(password):
     # Still a salted, memory-hard hash; existing hashes keep
     # verifying at their original cost.
     return generate_password_hash(password, method="scrypt:16384:8:1")
+
+
+# Precomputed-format dummy hash for constant-time-ish login failures
+# (value is not a credential; it only burns the same CPU as a check).
+_DUMMY_HASH = generate_password_hash("not-a-real-password",
+                                     method="scrypt:16384:8:1")
 
 
 class DuplicateAttemptError(Exception):
@@ -217,15 +236,25 @@ def init_db():
         def _seed(username, password, role, display_name,
                   branch=None, class_name=None, keep_display=False):
             row = conn.execute(
-                "SELECT id FROM users WHERE username = ?",
+                "SELECT id, password_hash FROM users WHERE username = ?",
                 (username,)).fetchone()
             if row:
+                # Env password (when set) is the source of truth:
+                # this is how a leaked/known seed password is rotated.
+                if password and not check_password_hash(
+                        row["password_hash"], password):
+                    conn.execute(
+                        "UPDATE users SET password_hash = ? WHERE id = ?",
+                        (_hash_password(password), row["id"]))
                 conn.execute(
                     "UPDATE users SET role = ?, status = 'approved'"
                     + ("" if keep_display else ", display_name = ?")
                     + " WHERE id = ?",
                     (role, row["id"]) if keep_display
                     else (role, display_name, row["id"]))
+            elif not password:
+                print(f"WARNING: seed account {username} not created: "
+                      "its password env var is not set.")
             else:
                 conn.execute(
                     "INSERT INTO users (username, password_hash, role,"
@@ -233,14 +262,24 @@ def init_db():
                     " VALUES (?, ?, ?, ?, 'approved', ?, ?)",
                     (username, _hash_password(password), role,
                      display_name, branch, class_name))
-        for username, password, role, display_name in DEMO_USERS:
-            _seed(username, password, role, display_name)
-        for username, password, role, display_name in PRIMARY_ADMIN_USERS:
-            _seed(username, password, role, display_name)
-        for username, password, role, display_name in GROUP_MEMBER_USERS:
+        demo_password = os.environ.get("DEMO_ADMIN_PASSWORD")
+        if demo_password:
+            _seed(DEMO_ADMIN_USERNAME, demo_password,
+                  "admin", "Administrator")
+        else:
+            # No demo password configured: remove the well-known demo
+            # Admin account entirely instead of leaving it guessable.
+            conn.execute("DELETE FROM users WHERE username = ?"
+                         " AND role = 'admin'", (DEMO_ADMIN_USERNAME,))
+        _seed(PRIMARY_ADMIN_USERNAME,
+              os.environ.get("PRIMARY_ADMIN_PASSWORD"),
+              "admin", PRIMARY_ADMIN_NAME)
+        group_passwords = _group_member_passwords()
+        for username, display_name in GROUP_MEMBER_USERS:
             # keep_display: Admin edits to a member's name/branch/class
             # survive restarts (branch/class only set on first seed).
-            _seed(username, password, role, display_name,
+            _seed(username, group_passwords.get(username),
+                  "student", display_name,
                   GROUP_MEMBER_BRANCH, GROUP_MEMBER_CLASS,
                   keep_display=True)
 
@@ -277,7 +316,12 @@ def authenticate(username, password):
             " LIMIT 1",
             (username, username, username),
         ).fetchone()
-    if not row or not check_password_hash(row["password_hash"], password):
+    if not row:
+        # Spend the same hashing time as a real check so response
+        # timing does not reveal whether the account exists.
+        check_password_hash(_DUMMY_HASH, password or "")
+        return None
+    if not check_password_hash(row["password_hash"], password):
         return None
     return _public_user(row)
 

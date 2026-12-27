@@ -3,8 +3,9 @@
 Run:  python app.py
 Then open http://127.0.0.1:5000  (the backend also serves the frontend)
 
-Login panels (passwords stored hashed in SQLite):
-  Admin    username: admin    password: admin123 (fallback)
+Login panels (passwords stored hashed in SQLite; seed passwords come
+from environment variables only - see database.py):
+  Admin    primary Admin account (PRIMARY_ADMIN_PASSWORD env var)
   Students group members by PRN (CSE branch, TE class) and
            Admin-approved signups; no seeded demo student.
 
@@ -72,6 +73,9 @@ the password is the same either way.
 """
 import gzip
 import os
+import secrets
+import threading
+import time
 import re
 import smtplib
 from email.message import EmailMessage
@@ -88,12 +92,22 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "frontend"))
 
 app = Flask(__name__)
-# Set SECRET_KEY in the hosting environment for production. The fallback
-# keeps the classroom demo working with zero configuration.
-app.secret_key = os.environ.get("SECRET_KEY", "ai-quiz-generator-demo-secret")
+# SECURITY: never a known fallback secret - anyone who read the public
+# source could forge an Admin session cookie. Without SECRET_KEY an
+# ephemeral random key is generated (sessions end on restart).
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+if not os.environ.get("SECRET_KEY"):
+    print("WARNING: SECRET_KEY env var not set; using an ephemeral "
+          "random key (logins will not survive a restart).")
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    # Secure cookie on the HTTPS host (Render sets RENDER_*); plain
+    # http://127.0.0.1 local demo still works.
+    SESSION_COOKIE_SECURE=bool(
+        os.environ.get("SESSION_COOKIE_SECURE")
+        or os.environ.get("RENDER_EXTERNAL_URL")),
+    PERMANENT_SESSION_LIFETIME=12 * 60 * 60,
     # Reject absurd request bodies instead of tying up a worker
     # thread (largest legit body: notes text or a warning snapshot).
     MAX_CONTENT_LENGTH=4 * 1024 * 1024,
@@ -110,6 +124,57 @@ for _asset in ("index.html", os.path.join("css", "style.css"),
     if not os.path.isfile(os.path.join(FRONTEND_DIR, _asset)):
         print(f"WARNING: frontend file missing: frontend/{_asset} "
               f"(looked in {FRONTEND_DIR})")
+
+
+# ---- Rate limiting (in-memory; single free-hosting instance) ----------
+# Keyed per account/IP so a whole class behind one college NAT is not
+# locked out together. Failed logins and wrong access codes are the
+# brute-force surfaces; signups are capped against request flooding.
+_rate_lock = threading.Lock()
+_rate_hits = {}
+
+
+def _rate_limited(key, limit, window_seconds):
+    """True if `key` already has `limit` hits inside the window."""
+    now = time.monotonic()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(key, [])
+                if now - t < window_seconds]
+        _rate_hits[key] = hits
+        if len(_rate_hits) > 10000:  # bound memory under attack
+            for stale in [k for k, v in _rate_hits.items() if not v]:
+                del _rate_hits[stale]
+        return len(hits) >= limit
+
+
+def _rate_hit(key):
+    with _rate_lock:
+        _rate_hits.setdefault(key, []).append(time.monotonic())
+
+
+def _rate_clear(key):
+    with _rate_lock:
+        _rate_hits.pop(key, None)
+
+
+def _client_ip():
+    return request.remote_addr or "unknown"
+
+
+@app.before_request
+def _csrf_origin_check():
+    # CSRF defence for state-changing API calls: a browser always sends
+    # Origin on cross-site POSTs; reject when it is not this site.
+    # (Session cookie is also SameSite=Lax.) Non-browser clients that
+    # send no Origin are unaffected.
+    if request.method in ("POST", "PUT", "DELETE") \
+            and request.path.startswith("/api/"):
+        origin = request.headers.get("Origin")
+        if origin:
+            from urllib.parse import urlparse
+            if urlparse(origin).netloc != request.host:
+                return jsonify({"error": "Cross-site request blocked."}), 403
+    return None
 
 
 def current_user():
@@ -165,9 +230,30 @@ def add_cors(response):
             response.headers["Cache-Control"] = "public, max-age=3600"
     elif request.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    # No CORS headers: the frontend is same-origin, so no other site
+    # needs (or gets) cross-origin access to this API.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = (
+        "camera=(self), microphone=(self), geolocation=()")
+    # CSP: own JS/CSS only, plus the pinned jsDelivr proctoring models
+    # (TensorFlow.js / COCO-SSD / BlazeFace load weights from Google
+    # storage). Warning snapshots are data: URLs; camera preview blob:.
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; media-src 'self' blob:; "
+        "connect-src 'self' https://storage.googleapis.com "
+        "https://tfhub.dev https://www.kaggle.com; "
+        "worker-src 'self' blob:; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; "
+        "frame-ancestors 'none'")
+    if request.headers.get("X-Forwarded-Proto") == "https" \
+            or request.is_secure:
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains")
     # Gzip text/JSON responses (app.js ~76 KB -> ~16 KB, quiz lists
     # and history shrink similarly). No extra dependency needed.
     if (response.status_code == 200
@@ -218,9 +304,15 @@ def login():
     if not username or not password:
         return jsonify({"error": "Please enter your email or PRN / user ID "
                         "and password."}), 400
+    rate_key = f"login:{_client_ip()}:{username}"
+    if _rate_limited(rate_key, 10, 300):
+        return jsonify({"error": "Too many failed login attempts. "
+                        "Please wait 5 minutes and try again."}), 429
     user = database.authenticate(username, password)
     if not user:
+        _rate_hit(rate_key)
         return jsonify({"error": "Invalid email / PRN or password."}), 401
+    _rate_clear(rate_key)
     if user.get("status") == "pending":
         return jsonify({"error": "Your account request is pending Admin "
                         "approval. You can log in after the Admin approves it."}), 403
@@ -232,6 +324,7 @@ def login():
             {"error": f"This account is not a {role} account. "
                       f"Please use the {user['role'].title()} Login panel."}), 403
     session.clear()
+    session.permanent = True
     session["user"] = user
     return jsonify({"user": user})
 
@@ -265,8 +358,8 @@ def _validate_student_fields(data, email_required):
         return None, "Please enter your email address."
     if email and not EMAIL_RE.match(email):
         return None, "Please enter a valid email address."
-    if len(password) < 6:
-        return None, "Password must be at least 6 characters."
+    if len(password) < 8:
+        return None, "Password must be at least 8 characters."
     contact_number = (data.get("contact_number")
                       or data.get("contact") or "").strip()[:25]
     if contact_number and not CONTACT_RE.match(contact_number):
@@ -329,6 +422,11 @@ def send_status_email(student, approved):
 @app.post("/api/signup")
 def signup():
     """New student account request: pending until the Admin approves."""
+    rate_key = f"signup:{_client_ip()}"
+    if _rate_limited(rate_key, 60, 3600):
+        return jsonify({"error": "Too many account requests. "
+                        "Please try again later."}), 429
+    _rate_hit(rate_key)
     fields, error = _validate_student_fields(
         request.get_json(silent=True) or {}, email_required=True)
     if error:
@@ -486,6 +584,9 @@ def sample():
 @login_required("admin")
 def analyze():
     notes = (request.get_json(silent=True) or {}).get("notes", "").strip()
+    if len(notes) > 200_000:
+        return jsonify({"error": "Notes are too long (max 200,000 "
+                        "characters)."}), 400
     if not notes:
         return jsonify({"error": "Please provide notes to analyze."}), 400
     return jsonify(analyze_notes(notes))
@@ -532,6 +633,9 @@ def generate():
     if starts_at and ends_at and ends_at <= starts_at:
         return jsonify({"error": "Quiz end date/time must be after the "
                         "start date/time."}), 400
+    if len(notes) > 200_000:
+        return jsonify({"error": "Notes are too long (max 200,000 "
+                        "characters)."}), 400
     if not notes:
         return jsonify({"error": "Please provide notes to generate a quiz."}), 400
     try:
@@ -675,7 +779,12 @@ def _check_access_code(quiz):
     if not code:
         return (jsonify({"error": "Please enter the quiz access code "
                          "given by your Admin."}), 400), code
+    rate_key = f"code:{current_user()['username']}:{quiz.get('id')}"
+    if _rate_limited(rate_key, 20, 600):
+        return (jsonify({"error": "Too many incorrect access-code "
+                         "attempts. Please wait 10 minutes."}), 429), code
     if code != database.normalize_access_code(quiz.get("access_code")):
+        _rate_hit(rate_key)
         return (jsonify({"error": "Incorrect quiz access code. Please "
                          "check the code given by your Admin and try "
                          "again."}), 403), code
