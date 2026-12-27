@@ -135,7 +135,7 @@ def add_cors(response):
         response.headers["Cache-Control"] = "no-cache"
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     return response
 
 
@@ -199,6 +199,7 @@ def me():
 
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+CONTACT_RE = re.compile(r"^[+0-9][0-9\s\-()]{6,19}$")
 
 
 def _validate_student_fields(data, email_required):
@@ -216,6 +217,10 @@ def _validate_student_fields(data, email_required):
         return None, "Please enter a valid email address."
     if len(password) < 6:
         return None, "Password must be at least 6 characters."
+    contact_number = (data.get("contact_number")
+                      or data.get("contact") or "").strip()[:25]
+    if contact_number and not CONTACT_RE.match(contact_number):
+        return None, "Please enter a valid contact number."
     branch = (data.get("branch") or "").strip()[:60]
     class_name = (data.get("class_name") or data.get("class") or "").strip()[:60]
     if not branch:
@@ -224,7 +229,8 @@ def _validate_student_fields(data, email_required):
         return None, "Please select the student's class."
     return {"name": name, "username": username, "email": email or None,
             "password": password, "branch": branch,
-            "class_name": class_name}, None
+            "class_name": class_name,
+            "contact_number": contact_number or None}, None
 
 
 def send_status_email(student, approved):
@@ -281,7 +287,8 @@ def signup():
         student = database.create_student(
             fields["username"], fields["password"], fields["name"],
             email=fields["email"], status="pending",
-            branch=fields["branch"], class_name=fields["class_name"])
+            branch=fields["branch"], class_name=fields["class_name"],
+            contact_number=fields["contact_number"])
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     return jsonify({
@@ -292,7 +299,7 @@ def signup():
                    "configured on the server.",
         "student": {k: student[k] for k in
                     ("username", "display_name", "email", "status",
-                     "branch", "class_name")},
+                     "branch", "class_name", "contact_number")},
     }), 201
 
 
@@ -307,7 +314,8 @@ def admin_create_student():
         student = database.create_student(
             fields["username"], fields["password"], fields["name"],
             email=fields["email"], status="approved",
-            branch=fields["branch"], class_name=fields["class_name"])
+            branch=fields["branch"], class_name=fields["class_name"],
+            contact_number=fields["contact_number"])
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     return jsonify({"student": student,
@@ -323,6 +331,30 @@ def admin_students():
         "students": students,
         "pending_requests": [s for s in students if s["status"] == "pending"],
     })
+
+
+@app.put("/api/admin/students/<username>")
+@login_required("admin")
+def admin_update_student(username):
+    """Admin edits a student's name, email, contact, branch and class."""
+    data = request.get_json(silent=True) or {}
+    # Reuse validation with a dummy password/username (not changed here).
+    data = {**data, "username": username, "password": "unused-password"}
+    fields, error = _validate_student_fields(data, email_required=False)
+    if error:
+        return jsonify({"error": error}), 400
+    try:
+        student = database.update_student(
+            username, fields["name"], email=fields["email"],
+            contact_number=fields["contact_number"],
+            branch=fields["branch"], class_name=fields["class_name"])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    if not student:
+        return jsonify({"error": "Student not found."}), 404
+    return jsonify({"student": student,
+                    "message": f"Student updated: {student['display_name']} "
+                               f"({student['username']})."})
 
 
 @app.delete("/api/admin/students/<username>")

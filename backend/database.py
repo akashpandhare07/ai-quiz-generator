@@ -104,6 +104,7 @@ def init_db():
         # Branch + Class cohort for quiz scheduling.
         _add_column_if_missing(conn, "users", "branch", "TEXT")
         _add_column_if_missing(conn, "users", "class_name", "TEXT")
+        _add_column_if_missing(conn, "users", "contact_number", "TEXT")
         # Soft delete for student removal: a removed student can no
         # longer log in and disappears from the Admin's student list,
         # but the row is kept so past attempts and warning photo proof
@@ -178,10 +179,7 @@ def init_db():
                 " ON CONFLICT(username) DO UPDATE SET"
                 " password_hash = excluded.password_hash,"
                 " role = excluded.role,"
-                " display_name = excluded.display_name,"
-                " status = 'approved',"
-                " branch = excluded.branch,"
-                " class_name = excluded.class_name",
+                " status = 'approved'",
                 (username, generate_password_hash(password), role, display_name,
                  GROUP_MEMBER_BRANCH, GROUP_MEMBER_CLASS),
             )
@@ -192,6 +190,7 @@ def _public_user(row):
             "display_name": row["display_name"],
             "email": row["email"], "status": row["status"] or "approved",
             "branch": row["branch"], "class_name": row["class_name"],
+            "contact_number": row["contact_number"],
             "created_at": row["created_at"],
             "notification_status": row["notification_status"],
             "notification_message": row["notification_message"]}
@@ -210,7 +209,7 @@ def authenticate(username, password):
             # wins over an email match if both somehow exist.
             "SELECT username, password_hash, role, display_name, email,"
             " status, created_at, notification_status, notification_message,"
-            " branch, class_name"
+            " branch, class_name, contact_number"
             " FROM users WHERE deleted_at IS NULL"
             " AND (username = ? COLLATE NOCASE"
             " OR email = ? COLLATE NOCASE)"
@@ -236,7 +235,7 @@ def get_user(username):
         row = conn.execute(
             "SELECT username, password_hash, role, display_name, email,"
             " status, created_at, notification_status, notification_message,"
-            " branch, class_name"
+            " branch, class_name, contact_number"
             " FROM users WHERE username = ? COLLATE NOCASE"
             " AND deleted_at IS NULL",
             (username,),
@@ -245,7 +244,8 @@ def get_user(username):
 
 
 def create_student(username, password, display_name, email=None,
-                   status="approved", branch=None, class_name=None):
+                   status="approved", branch=None, class_name=None,
+                   contact_number=None):
     """Create a student account. Raises ValueError on duplicates.
 
     If this user ID belongs to a student the Admin previously removed
@@ -258,6 +258,7 @@ def create_student(username, password, display_name, email=None,
     email = (email or "").strip().lower() or None
     branch = (branch or "").strip() or None
     class_name = (class_name or "").strip() or None
+    contact_number = (contact_number or "").strip() or None
     now = datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
         existing = conn.execute(
@@ -294,24 +295,26 @@ def create_student(username, password, display_name, email=None,
                 "UPDATE users SET username = ?, password_hash = ?,"
                 " role = 'student', display_name = ?, email = ?,"
                 " status = ?, created_at = ?, branch = ?, class_name = ?,"
+                " contact_number = ?,"
                 " deleted_at = NULL, notification_status = NULL,"
                 " notification_message = NULL WHERE id = ?",
                 (username, generate_password_hash(password), display_name,
-                 email, status, now, branch, class_name, existing["id"]))
+                 email, status, now, branch, class_name, contact_number,
+                 existing["id"]))
         else:
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, display_name,"
-                " email, status, created_at, branch, class_name)"
-                " VALUES (?, ?, 'student', ?, ?, ?, ?, ?, ?)",
+                " email, status, created_at, branch, class_name, contact_number)"
+                " VALUES (?, ?, 'student', ?, ?, ?, ?, ?, ?, ?)",
                 (username, generate_password_hash(password), display_name,
-                 email, status, now, branch, class_name),
+                 email, status, now, branch, class_name, contact_number),
             )
     return get_user(username)
 
 def list_students(status=None):
     query = ("SELECT username, password_hash, role, display_name, email,"
              " status, created_at, notification_status, notification_message,"
-            " branch, class_name"
+            " branch, class_name, contact_number"
              " FROM users WHERE role = 'student' AND deleted_at IS NULL")
     params = []
     if status:
@@ -321,6 +324,36 @@ def list_students(status=None):
     with _connect() as conn:
         rows = conn.execute(query, params).fetchall()
     return [_public_user(r) for r in rows]
+
+
+def update_student(username, display_name, email=None, contact_number=None,
+                   branch=None, class_name=None):
+    """Admin edits student info. Returns updated user or None.
+    Raises ValueError if the new email collides with another account."""
+    email = (email or "").strip().lower() or None
+    contact_number = (contact_number or "").strip() or None
+    branch = (branch or "").strip() or None
+    class_name = (class_name or "").strip() or None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, username FROM users WHERE username = ? COLLATE NOCASE"
+            " AND role = 'student' AND deleted_at IS NULL",
+            (username,)).fetchone()
+        if not row:
+            return None
+        if email and conn.execute(
+                "SELECT 1 FROM users WHERE deleted_at IS NULL AND id != ?"
+                " AND (email = ? COLLATE NOCASE"
+                " OR username = ? COLLATE NOCASE)",
+                (row["id"], email, email)).fetchone():
+            raise ValueError(
+                "This email is already registered with another account.")
+        conn.execute(
+            "UPDATE users SET display_name = ?, email = ?,"
+            " contact_number = ?, branch = ?, class_name = ? WHERE id = ?",
+            (display_name, email, contact_number, branch, class_name,
+             row["id"]))
+    return get_user(row["username"])
 
 
 def set_student_status(username, status):
