@@ -84,6 +84,9 @@ def init_db():
         _add_column_if_missing(conn, "quizzes", "timer_per_question", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "quizzes", "proctored", "INTEGER DEFAULT 1")
         _add_column_if_missing(conn, "quizzes", "access_code", "TEXT")
+        # Soft delete: a deleted quiz disappears for students/Admin list
+        # and can no longer be started, but past attempts stay in history.
+        _add_column_if_missing(conn, "quizzes", "deleted_at", "TEXT")
         _add_column_if_missing(conn, "attempts", "student", "TEXT")
         _add_column_if_missing(conn, "attempts", "warnings", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "attempts", "auto_submitted", "INTEGER DEFAULT 0")
@@ -277,6 +280,8 @@ def _quiz_summary(row, include_access_code=False):
         "difficulty": row["difficulty"],
         "question_count": len(json.loads(row["questions"])),
         "timer_per_question": row["timer_per_question"] or 0,
+        "total_time_seconds": (row["timer_per_question"] or 0)
+        * len(json.loads(row["questions"])),
         "proctored": bool(row["proctored"]),
         "created_by": row["created_by"],
         "created_at": row["created_at"],
@@ -291,20 +296,48 @@ def _quiz_summary(row, include_access_code=False):
 def list_quizzes(limit=50, include_access_code=False):
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM quizzes ORDER BY created_at DESC LIMIT ?", (limit,)
+            "SELECT * FROM quizzes WHERE deleted_at IS NULL"
+            " ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
     return [_quiz_summary(r, include_access_code) for r in rows]
 
 
 def get_quiz(quiz_id):
     with _connect() as conn:
-        row = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM quizzes WHERE id = ? AND deleted_at IS NULL",
+            (quiz_id,)).fetchone()
     if not row:
         return None
     quiz = _quiz_summary(row, include_access_code=True)
     quiz["id"] = row["id"]
     quiz["questions"] = json.loads(row["questions"])
     return quiz
+
+
+def delete_quiz(quiz_id):
+    """Soft-delete a published quiz. Returns summary dict or None.
+
+    The quiz is removed from the Admin/student lists and can no longer
+    be verified, started or submitted. Past attempts are kept, so the
+    Admin's attempt history (which joins the quiz title) stays intact.
+    Deleting an already-deleted or unknown quiz returns None.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM quizzes WHERE id = ? AND deleted_at IS NULL",
+            (quiz_id,)).fetchone()
+        if not row:
+            return None
+        attempts = conn.execute(
+            "SELECT COUNT(*) AS n FROM attempts WHERE quiz_id = ?",
+            (quiz_id,)).fetchone()["n"]
+        conn.execute(
+            "UPDATE quizzes SET deleted_at = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), quiz_id))
+    summary = _quiz_summary(row, include_access_code=True)
+    summary["attempts_kept"] = attempts
+    return summary
 
 
 def save_attempt(quiz_id, result, time_taken_seconds, student=None,

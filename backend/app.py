@@ -22,10 +22,13 @@ API:
   GET  /api/sample          sample notes (admin)
   POST /api/analyze         {notes} -> content analysis (admin)
   POST /api/generate        {notes, title, difficulty, count, shuffle,
-                             timer_per_question, proctored} -> published
+                             timer_per_question and/or total_time_seconds,
+                             proctored} -> published
                              quiz summary (admin)
   GET  /api/quizzes         published quizzes (admin sees access codes,
                              student never does)
+  DELETE /api/quizzes/<id>  delete a published quiz (admin; removed from
+                             student list, past attempts kept in history)
   POST /api/quizzes/<id>/start  {access_code} -> quiz questions, answers
                              hidden (student; wrong code is rejected)
   POST /api/submit          {quiz_id, answers, time_taken_seconds}
@@ -102,7 +105,7 @@ def add_cors(response):
         response.headers["Cache-Control"] = "no-cache"
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
     return response
 
 
@@ -337,13 +340,21 @@ def generate():
         count = max(1, min(20, int(data.get("count", 5))))
     except (TypeError, ValueError):
         count = 5
-    try:
-        timer = int(data.get("timer_per_question", 0))
-    except (TypeError, ValueError):
-        timer = 0
-    # Admin sets seconds per question (0 = no timer). The student's total
-    # time is questions x seconds per question.
-    timer = max(0, min(600, timer))
+    # Admin can set the time either as seconds per question or as the
+    # total quiz time in seconds; total time = questions x per-question.
+    # 0 means no timer. Seconds per question wins if both are sent.
+    timer = None
+    if data.get("timer_per_question") is not None:
+        try:
+            timer = int(data.get("timer_per_question"))
+        except (TypeError, ValueError):
+            timer = 0
+    total_time = None
+    if data.get("total_time_seconds") is not None:
+        try:
+            total_time = int(data.get("total_time_seconds"))
+        except (TypeError, ValueError):
+            total_time = 0
     title = (data.get("title") or "").strip()[:120] or None
     if not notes:
         return jsonify({"error": "Please provide notes to generate a quiz."}), 400
@@ -351,6 +362,11 @@ def generate():
         questions = generate_quiz(notes, difficulty, count, bool(data.get("shuffle", True)))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    if timer is None:
+        # Derive per-question time from the Admin's total quiz time,
+        # using the number of questions actually generated.
+        timer = round(total_time / max(1, len(questions))) if total_time else 0
+    timer = max(0, min(600, timer))
     quiz_id = database.save_quiz(
         difficulty, questions, title=title,
         created_by=current_user()["username"],
@@ -363,8 +379,8 @@ def generate():
     quiz = database.get_quiz(quiz_id)
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
-                     "timer_per_question", "proctored", "created_at",
-                     "access_code")})
+                     "timer_per_question", "total_time_seconds",
+                     "proctored", "created_at", "access_code")})
 
 
 @app.get("/api/quizzes")
@@ -374,6 +390,28 @@ def quizzes():
     is_admin = current_user()["role"] == "admin"
     return jsonify({"quizzes": database.list_quizzes(
         include_access_code=is_admin)})
+
+
+@app.delete("/api/quizzes/<quiz_id>")
+@login_required("admin")
+def delete_quiz(quiz_id):
+    """Admin deletes a published quiz.
+
+    It disappears from the student (and Admin) quiz list and can no
+    longer be started or submitted. Past attempts are kept in history.
+    """
+    deleted = database.delete_quiz(quiz_id)
+    if not deleted:
+        return jsonify({"error": "Quiz not found. It may already be deleted."}), 404
+    return jsonify({
+        "status": "deleted",
+        "quiz_id": deleted["quiz_id"],
+        "title": deleted["title"],
+        "attempts_kept": deleted["attempts_kept"],
+        "message": f"Quiz deleted: {deleted['title']}. Students can no "
+                   f"longer see or attempt it. Past attempts "
+                   f"({deleted['attempts_kept']}) are kept in history.",
+    })
 
 
 def _check_access_code(quiz):
@@ -409,7 +447,8 @@ def verify_quiz_code(quiz_id):
         session["unlocked_quizzes"] = unlocked + [quiz_id]
     return jsonify({k: quiz[k] for k in
                     ("quiz_id", "title", "difficulty", "question_count",
-                     "timer_per_question", "proctored")})
+                     "timer_per_question", "total_time_seconds",
+                     "proctored")})
 
 
 @app.post("/api/quizzes/<quiz_id>/start")
@@ -434,6 +473,7 @@ def start_quiz(quiz_id):
         "quiz_id": quiz["quiz_id"], "title": quiz["title"],
         "difficulty": quiz["difficulty"],
         "timer_per_question": quiz["timer_per_question"],
+        "total_time_seconds": quiz["total_time_seconds"],
         "proctored": quiz["proctored"],
         "questions": [{"question": q["question"], "options": q["options"]}
                       for q in quiz["questions"]],
