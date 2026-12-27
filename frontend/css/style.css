@@ -28,8 +28,11 @@ body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,Arial,sans-serif;ba
 .user-badge{font-weight:700;color:#fff;border:1px solid rgba(255,255,255,.45);border-radius:999px;padding:6px 14px;background:rgba(255,255,255,.12)}
 
 /* Admin notification bell + badge + dropdown */
-.notif-wrap{position:relative;display:inline-flex}
-.notif-btn{position:relative;display:inline-grid;place-items:center;padding:7px 10px;line-height:0}
+.notif-wrap{position:relative;display:inline-flex;flex:0 0 auto;visibility:visible;opacity:1}
+.notif-wrap:not(.hidden){display:inline-flex!important}
+.notif-btn{position:relative;display:inline-grid;place-items:center;padding:7px 10px;line-height:0;
+  min-width:40px;min-height:38px;color:#fff;visibility:visible;opacity:1}
+.notif-btn svg{display:block;width:20px;height:20px}
 .notif-badge{position:absolute;top:-7px;right:-7px;min-width:20px;height:20px;padding:0 5px;
   display:inline-grid;place-items:center;border-radius:999px;background:#dc2626;color:#fff;
   font-size:12px;font-weight:800;line-height:1;border:2px solid var(--navy)}
