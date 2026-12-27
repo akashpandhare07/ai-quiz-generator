@@ -240,3 +240,4 @@ button.palette-dot{cursor:pointer;font:inherit;border:1.5px solid var(--border)}
 .advanced-options summary::-webkit-details-marker{display:none}
 .advanced-options summary::after{content:"\25BE";float:right;color:var(--muted)}
 .advanced-options[open] summary::after{content:"\25B4"}
+.proctor-checklist{position:static;max-height:none;box-shadow:none}
