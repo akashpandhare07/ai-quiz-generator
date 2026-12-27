@@ -193,3 +193,5 @@ body.dark .score-ring{color:var(--text)}
   #cameraPreview{width:150px;height:112px}
 }
 @media print{.topbar,.hero,.panel-nav,.portal-footer,#inputSection,#quizSection,#historySection,.result-head+.row{display:none}}
+button.palette-dot{cursor:pointer;font:inherit;border:1.5px solid var(--border)}
+.option:disabled{opacity:.65;cursor:not-allowed}
