@@ -647,6 +647,7 @@ function renderNotifications() {
 }
 async function fetchNotifications() {
   if (!currentUser || currentUser.role !== "admin") return;
+  if (document.hidden) return; // no polling from a background tab
   try {
     const previousPending = notifCounts.pending_requests;
     notifCounts = await api(
@@ -667,7 +668,7 @@ async function fetchNotifications() {
 function startNotificationPolling() {
   stopNotificationPolling();
   fetchNotifications();
-  notifTimer = setInterval(fetchNotifications, 15000);
+  notifTimer = setInterval(fetchNotifications, 30000);
 }
 function stopNotificationPolling() {
   if (notifTimer) clearInterval(notifTimer);
@@ -1206,6 +1207,7 @@ $("difficulty").onclick = (e) => {
   difficulty = e.target.dataset.value;
   document.querySelectorAll("#difficulty button").forEach((b) =>
     b.classList.toggle("active", b === e.target));
+  updateQuizSummary();
 };
 
 $("analyzeBtn").onclick = async () => {
@@ -1246,18 +1248,55 @@ function syncPerQuestionFromTotal() {
   $("totalTime").value = total ? String(Math.round((total / 60) * 100) / 100) : "0";
 }
 let lastTimeField = "timer";
-$("timer").addEventListener("input", () => { lastTimeField = "timer"; syncTotalFromPerQuestion();
+$("timer").addEventListener("input", () => {
+  lastTimeField = "timer"; syncTotalFromPerQuestion(); updateQuizSummary();
+});
 $("perQuestionTimer").onchange = () => {
   const on = $("perQuestionTimer").value === "1";
   $("timer").disabled = !on; $("totalTime").disabled = !on;
   if (!on) $("totalTimeSummary").innerHTML =
     "<b>Total quiz time: No timer</b> (per-question timer is Off)";
   else syncTotalFromPerQuestion();
-}; });
-$("count").addEventListener("change", syncTotalFromPerQuestion);
+  updateQuizSummary();
+};
+$("count").addEventListener("change", () => {
+  syncTotalFromPerQuestion(); updateQuizSummary();
+});
 $("totalTime").addEventListener("input", () => { lastTimeField = "totalTime"; });
-$("totalTime").addEventListener("change", syncPerQuestionFromTotal);
+$("totalTime").addEventListener("change", () => {
+  syncPerQuestionFromTotal(); updateQuizSummary();
+});
+["shuffle", "allowPrevious", "proctored", "quizStartAt", "quizEndAt"]
+  .forEach((id) => $(id).addEventListener("change", updateQuizSummary));
+document.querySelectorAll("#quizBranch input, #quizClass input")
+  .forEach((b) => b.addEventListener("change", updateQuizSummary));
+
+// One-line plain summary so the Admin can publish without opening
+// Advanced Options: shows every default that will be used.
+function updateQuizSummary() {
+  const el = $("quizSummary");
+  if (!el) return;
+  const count = Number($("count").value) || 0;
+  const timerOn = $("perQuestionTimer").value === "1";
+  const per = Math.max(0, Math.min(600, Number($("timer").value) || 0));
+  const time = timerOn && per
+    ? `${per} sec per question (${formatDuration(per * count)} total)`
+    : "no timer";
+  const branches = selectedChecklist("quizBranch", "All Branches").join(", ");
+  const classes = selectedChecklist("quizClass", "All Classes").join(", ");
+  const start = $("quizStartAt").value, end = $("quizEndAt").value;
+  const when = start || end
+    ? `scheduled${start ? " from " + start.replace("T", " ") : ""}` +
+      `${end ? " to " + end.replace("T", " ") : ""}`
+    : "opens immediately";
+  el.innerHTML = `<b>Ready to publish:</b> ${count} questions &middot; ` +
+    `${difficulty[0].toUpperCase() + difficulty.slice(1)} &middot; ${time} ` +
+    `&middot; Proctored ${$("proctored").value === "1" ? "On" : "Off"} ` +
+    `&middot; ${esc(branches)} / ${esc(classes)} &middot; ${esc(when)}. ` +
+    `Change anything in Advanced Options below if needed.`;
+}
 syncTotalFromPerQuestion();
+updateQuizSummary();
 
 $("generateBtn").onclick = async () => {
   // If the Admin last typed the total time, apply it before publishing.
@@ -1571,14 +1610,52 @@ function proofGrid(warnings, showStudent) {
         `${w.student_name && w.student ? ` (${esc(w.student)})` : ""}<br>` : "") +
     `Quiz: ${esc(w.quiz_title || "Quiz")}<br>` +
     `Warning type: ${esc(w.warning_type)}<br>` +
-    `Time: ${new Date(w.created_at).toLocaleString()}</div></div>`).join("") +
+    `Time: ${new Date(w.created_at).toLocaleString()}</div>` +
+    `<button class="btn danger proof-delete" type="button" ` +
+    `data-delete-warning="${esc(w.id)}" ` +
+    `data-warning-label="${esc(w.reason || w.warning_type || "warning")}">` +
+    `Delete Proof</button></div>`).join("") +
     `</div>`;
+}
+// Admin deletes one warning proof; refresh() redraws the panel it was in.
+function bindProofDeleteButtons(container, refresh) {
+  if (!container) return;
+  container.querySelectorAll("[data-delete-warning]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm(`Delete this warning proof (${btn.dataset.warningLabel})?\n\n` +
+          `Only the photo record will be removed. The student's attempt, ` +
+          `marks and warning count will stay unchanged.`)) return;
+      btn.disabled = true; btn.textContent = "Deleting...";
+      try {
+        await api(`/api/admin/warnings/${encodeURIComponent(btn.dataset.deleteWarning)}`,
+                  { method: "DELETE" });
+        await refresh();
+        fetchNotifications();
+      } catch (e) {
+        alert(e.message);
+        btn.disabled = false; btn.textContent = "Delete Proof";
+      }
+    };
+  });
+}
+function showWarningProofMsg(msg) {
+  const el = $("warningProofMsg");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
 }
 async function loadWarningProof() {
   if (!currentUser || currentUser.role !== "admin") return;
   try {
     const { warnings } = await api("/api/admin/warnings");
     $("warningProofList").innerHTML = proofGrid(warnings, true);
+    bindProofDeleteButtons($("warningProofList"), loadWarningProof);
+    const delAll = $("deleteAllWarningsBtn");
+    if (delAll) {
+      delAll.disabled = !warnings.length;
+      delAll.textContent = warnings.length
+        ? `Delete All Proof (${warnings.length})` : "Delete All Proof";
+    }
     // Viewing Warning Proof marks warnings as seen (clears the badge).
     // Background refreshes from other panels must not clear it.
     if (currentPanelId === "adminWarningsSection") {
@@ -1588,7 +1665,23 @@ async function loadWarningProof() {
   } catch (e) { $("warningProofList").innerHTML = `<p class="error">${esc(e.message)}</p>`; }
 }
 $("refreshWarningsBtn").onclick = loadWarningProof;
-async function showStudentDetail(username) {
+$("deleteAllWarningsBtn").onclick = async (e) => {
+  const btn = e.currentTarget;
+  if (!confirm("Delete ALL warning photo proof?\n\n" +
+      "Only the photo records will be removed. Students' attempts, " +
+      "marks and warning counts will stay unchanged.")) return;
+  btn.disabled = true; btn.textContent = "Deleting...";
+  try {
+    const res = await api("/api/admin/warnings", { method: "DELETE" });
+    showWarningProofMsg(res.message);
+    await loadWarningProof();
+    fetchNotifications();
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false; btn.textContent = "Delete All Proof";
+  }
+};
+async function showStudentDetail(username, scroll = true) {
   try {
     const data = await api(`/api/admin/students/${encodeURIComponent(username)}`);
     const st = data.student;
@@ -1611,8 +1704,10 @@ async function showStudentDetail(username) {
     };
     $("studentDetailAttempts").innerHTML = attemptsTable(data.attempts, false);
     $("studentDetailWarnings").innerHTML = proofGrid(data.warnings, false);
+    bindProofDeleteButtons($("studentDetailWarnings"),
+      () => showStudentDetail(username, false));
     showPanel("studentDetailSection");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (scroll) window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (e) { alert(e.message); }
 }
 $("backToStudentsBtn").onclick = () => {
