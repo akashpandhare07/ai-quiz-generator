@@ -538,6 +538,11 @@ function setLoginRole(role) {
     ? "Enter username or email"
     : "Enter your email or PRN (same password for both)";
   $("loginError").classList.add("hidden");
+  $("loginMsg").classList.add("hidden");
+  // Switching Admin/Student tab restarts the OTP flow for that role.
+  if (!$("forgotForm").classList.contains("hidden")) {
+    forgotResetStep(false);
+  }
 }
 $("loginTabs").onclick = (e) => {
   if (e.target.tagName === "BUTTON") setLoginRole(e.target.dataset.role);
@@ -556,13 +561,109 @@ $("loginForm").onsubmit = async (e) => {
     $("loginError").classList.remove("hidden");
   }
 };
-$("showSignupBtn").onclick = () => {
-  $("loginForm").classList.add("hidden");
-  $("signupForm").classList.remove("hidden");
+function showAuthForm(which) {
+  // Exactly one of login / signup / forgot-password is visible.
+  $("loginForm").classList.toggle("hidden", which !== "login");
+  $("signupForm").classList.toggle("hidden", which !== "signup");
+  $("forgotForm").classList.toggle("hidden", which !== "forgot");
+  $("signupPrompt").classList.toggle("hidden", which !== "login");
+}
+$("showSignupBtn").onclick = () => showAuthForm("signup");
+$("hideSignupBtn").onclick = () => showAuthForm("login");
+
+// ---- Forgot Password (Admin + Student): OTP to registered email -------
+// The server reply is deliberately generic (it never says whether
+// the account exists), so the UI just shows it and moves to the
+// code step. Role follows the selected Admin/Student login tab.
+function forgotResetStep(show) {
+  $("forgotCodeStep").classList.toggle("hidden", !show);
+  $("forgotSendBtn").classList.toggle("hidden", show);
+  $("forgotResetBtn").classList.toggle("hidden", !show);
+  $("forgotResendRow").classList.toggle("hidden", !show);
+}
+function forgotMessage(text, isError) {
+  $("forgotError").textContent = isError ? text : "";
+  $("forgotError").classList.toggle("hidden", !isError);
+  $("forgotMsg").textContent = isError ? "" : text;
+  $("forgotMsg").classList.toggle("hidden", isError);
+}
+$("showForgotBtn").onclick = () => {
+  $("forgotIdentifier").value = $("username").value.trim();
+  ["forgotCode", "forgotNewPassword", "forgotConfirmPassword"]
+    .forEach((id) => { $(id).value = ""; });
+  forgotResetStep(false);
+  forgotMessage("", false);
+  $("forgotMsg").classList.add("hidden");
+  showAuthForm("forgot");
+  $("forgotIdentifier").focus();
 };
-$("hideSignupBtn").onclick = () => {
-  $("signupForm").classList.add("hidden");
-  $("loginForm").classList.remove("hidden");
+$("hideForgotBtn").onclick = () => showAuthForm("login");
+async function sendForgotCode() {
+  const identifier = $("forgotIdentifier").value.trim();
+  if (!identifier) {
+    forgotMessage("Please enter your username / PRN or registered email.", true);
+    return;
+  }
+  $("forgotSendBtn").disabled = true;
+  $("forgotResendBtn").disabled = true;
+  try {
+    const res = await api("/api/forgot-password", { method: "POST",
+      body: JSON.stringify({ identifier, role: loginRole }) });
+    forgotMessage(res.message, false);
+    forgotResetStep(true);
+    $("forgotCode").focus();
+  } catch (err) {
+    forgotMessage(err.message, true);
+  } finally {
+    $("forgotSendBtn").disabled = false;
+    $("forgotResendBtn").disabled = false;
+  }
+}
+$("forgotForm").onsubmit = async (e) => {
+  e.preventDefault();
+  // Enter key: send the code first, then verify it.
+  if ($("forgotCodeStep").classList.contains("hidden")) {
+    await sendForgotCode();
+  } else {
+    $("forgotResetBtn").click();
+  }
+};
+$("forgotResendBtn").onclick = sendForgotCode;
+$("forgotResetBtn").onclick = async () => {
+  const code = $("forgotCode").value.replace(/\D/g, "");
+  const newPassword = $("forgotNewPassword").value;
+  if (code.length !== 6) {
+    forgotMessage("Please enter the 6-digit code sent to your registered email.", true);
+    return;
+  }
+  if (newPassword.length < 8) {
+    forgotMessage("New password must be at least 8 characters.", true);
+    return;
+  }
+  if (newPassword !== $("forgotConfirmPassword").value) {
+    forgotMessage("New password and confirm password do not match.", true);
+    return;
+  }
+  $("forgotResetBtn").disabled = true;
+  try {
+    const res = await api("/api/reset-password", { method: "POST",
+      body: JSON.stringify({
+        identifier: $("forgotIdentifier").value.trim(),
+        role: loginRole, code, new_password: newPassword,
+        confirm_password: $("forgotConfirmPassword").value }) });
+    ["forgotCode", "forgotNewPassword", "forgotConfirmPassword", "password"]
+      .forEach((id) => { $(id).value = ""; });
+    $("username").value = $("forgotIdentifier").value.trim();
+    showAuthForm("login");
+    $("loginError").classList.add("hidden");
+    $("loginMsg").textContent = res.message;
+    $("loginMsg").classList.remove("hidden");
+    $("password").focus();
+  } catch (err) {
+    forgotMessage(err.message, true);
+  } finally {
+    $("forgotResetBtn").disabled = false;
+  }
 };
 $("signupForm").onsubmit = async (e) => {
   e.preventDefault();
