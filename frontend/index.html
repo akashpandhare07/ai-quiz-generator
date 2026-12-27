@@ -155,18 +155,20 @@
 
   <section id="inputSection" class="card hidden">
     <h2>Create Quiz</h2>
-    <p class="muted">Only 2 steps: paste your notes, then publish. Everything else already has smart defaults.</p>
+    <p class="muted">Only 2 steps: paste or upload your notes, then publish. Everything else already has smart defaults.</p>
 
     <h3 class="step-heading"><span class="step-num">1</span> Add Notes</h3>
     <label class="field-label" for="quizTitleInput">Quiz Title <span class="muted">(optional)</span></label>
     <input id="quizTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g. Photosynthesis Quiz (leave blank for auto title)">
     <label class="field-label" for="notes">Notes</label>
-    <textarea id="notes" rows="9" placeholder="Paste your notes here (at least 5-6 complete sentences)..."></textarea>
+    <textarea id="notes" rows="9" placeholder="Paste your notes here, or upload a document below (at least 5-6 complete sentences)..."></textarea>
     <div class="row wrap">
-      <label class="btn secondary">Upload .txt<input id="fileInput" type="file" accept=".txt" hidden></label>
+      <label class="btn secondary">Upload Document<input id="fileInput" type="file" accept=".pdf,.docx,.pptx,.xlsx,.odt,.odp,.ods,.txt,.md,.markdown,.csv,.tsv,.html,.htm,.rtf,.log" hidden></label>
       <button id="sampleBtn" class="btn secondary" type="button">Load Sample Notes</button>
       <span id="wordCount" class="muted">0 words</span>
     </div>
+    <small class="muted">PDF, Word, PowerPoint, Excel, OpenDocument, TXT, MD, CSV, HTML or RTF (max 10 MB). You can also drag &amp; drop the file here. Text is extracted on the server and shown above for you to check before publishing.</small>
+    <p id="uploadStatus" class="muted hidden"></p>
 
     <h3 class="step-heading"><span class="step-num">2</span> Quick Settings</h3>
     <div class="config quick-config">
@@ -421,6 +423,6 @@
 </main>
 <footer class="portal-footer">AI Quiz Generator &middot; Proctored Examination Portal &middot; Admin publishes quizzes &middot; Students attempt with access code</footer>
 <script src="/js/proctor-detection.js?v=4"></script>
-<script src="/js/app.js?v=28"></script>
+<script src="/js/app.js?v=29"></script>
 </body>
 </html>
